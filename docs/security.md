@@ -72,6 +72,11 @@ Tailscale SSH uses a separate server. Disabling root/password login in OpenSSH
 says nothing about tailnet root authorization. Keel never edits tailnet policies;
 restrict them to the intended administrator and devices before verification.
 
+Both `secure` after preparation and `configure` reject public TCP rules on
+the verified Tailscale management port, including normalized custom ports.
+With a recorded Docker guard, review and migrate the guard before selecting
+web or custom access. Rerunning preparation cannot bypass these checks.
+
 ## Recovery and network limits
 
 `keel configure` uses the same connection proof and verification-ticket checks as

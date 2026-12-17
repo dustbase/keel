@@ -16,7 +16,7 @@ source lib/transaction.sh
 # shellcheck source=lib/security.sh
 source lib/security.sh
 cases=(entrypoint config keys key_staging boundary verify_boundary openssh_evidence tailscale_evidence tailscale_pty digest_locale ssh_checks listener firewall_preflight \
-  backup_restore scheduling partial_apply confirmation rollback_failure rollback_race interruption stale_verification public_port concurrency \
+  backup_restore scheduling partial_apply confirmation rollback_failure rollback_race interruption stale_verification secure_scope public_port concurrency \
   configure_input configure_gates configure_rollback configure_confirmation \
   configure_recovery_metadata configure_tailnet_ports configure_write_failure configure_interruption configure_transitions)
 if [[ "${1:-}" == --list ]]; then printf '%s\n' "${cases[@]}"; exit 0; fi
@@ -932,6 +932,21 @@ test_stale_verification() {
   KEEL_CONNECTION_ID=conn-1
   printf '\n' >> "$KEEL_CONFIG"
   expect_fail keel_secure
+}
+test_secure_scope() {
+  secure_fixture
+  KEEL_TS=yes KEEL_PROFILE=custom KEEL_CUSTOM=02222/tcp
+  keel_run_security_transaction() { fail 'Unsafe scope reached transaction.'; }
+  expect_fail keel_secure
+  KEEL_LOCAL_PORT=443 KEEL_PROFILE=web KEEL_CUSTOM=''
+  keel_atomic_write "$KEEL_STATE/verified" "$(keel_boot_id) 900 $(keel_config_digest) conn-1 443"
+  expect_fail keel_secure
+  KEEL_PROFILE=custom KEEL_CUSTOM=443/udp
+  keel_check_application_scope "$(keel_desired_rules)"
+  touch "$KEEL_STATE/docker-guard"
+  expect_fail keel_secure
+  KEEL_PROFILE=private
+  keel_check_application_scope "$(keel_desired_rules)"
 }
 test_public_port() {
   secure_fixture

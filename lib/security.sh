@@ -156,11 +156,23 @@ keel_require_verification() {
      "$port" == "$KEEL_LOCAL_PORT" ]] || keel_die 'Verification is stale or belongs to another connection. Run keel verify.'
   (( now >= ticks && now - ticks <= 3600 * $(getconf CLK_TCK) )) || keel_die 'Verification expired.'
 }
+# Apply the same scope checks after init and during guided profile changes.
+keel_check_application_scope() {
+  local desired="$1"
+  if [[ "$KEEL_TS" == yes && $'\n'"$desired"$'\n' == *$'\n'"public $KEEL_LOCAL_PORT/tcp"$'\n'* ]]; then
+    keel_die 'This profile would expose the tailnet-only management port publicly. Choose different application ports.'
+  fi
+  if [[ -e "$KEEL_STATE/docker-guard" && "$KEEL_PROFILE" =~ ^(web|custom)$ ]]; then
+    keel_die 'Review the installed Docker guard before switching to public application ports.'
+  fi
+}
 keel_secure() {
   keel_verify_identity || return 1
   keel_no_pending || return 1
   keel_require_verification || return 1
-  local digest
+  local digest desired
+  desired="$(keel_desired_rules)" || keel_die 'Cannot determine proposed firewall rules.'
+  keel_check_application_scope "$desired"
   digest="$(keel_config_digest)"
   if [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$digest" ]] &&
      keel_ssh_check && [[ "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]]; then
@@ -368,15 +380,10 @@ keel_configure() {
   fi
   keel_validate_config || keel_die 'Invalid application profile or ports; no changes applied.'
   desired="$(keel_desired_rules)" || keel_die 'Cannot determine proposed firewall rules.'
-  if [[ "$KEEL_TS" == yes ]] && grep -Fqx -- "public $KEEL_LOCAL_PORT/tcp" <<< "$desired"; then
-    keel_die 'This profile would expose the tailnet-only management port publicly. Choose different application ports.'
-  fi
+  keel_check_application_scope "$desired"
   if [[ "$KEEL_PROFILE" == "$old_profile" && "$KEEL_CUSTOM" == "$old_custom" ]]; then
     keel_ui_status INFO 'Application configuration is unchanged; no changes applied.'
     return 0
-  fi
-  if [[ -e "$KEEL_STATE/docker-guard" && "$KEEL_PROFILE" =~ ^(web|custom)$ ]]; then
-    keel_die 'Review the installed Docker guard before switching to public application ports.'
   fi
   keel_ui_section 'Configuration plan'
   keel_ui_field 'Current profile' "$old_profile"
