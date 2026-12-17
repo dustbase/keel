@@ -1,5 +1,8 @@
 # Disposable-VM release acceptance
 
+See the [final pin regression and security findings](PINNED-2026-12-17.md)
+for the corrected runtime and remaining limitations.
+
 The [ARM64 candidate review](RC-2026-12-17.md) covers installer, accounts,
 interrupted preparation, timing and recovery on both LTS releases.
 
