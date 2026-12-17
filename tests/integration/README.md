@@ -1,5 +1,8 @@
 # Disposable-VM release acceptance
 
+The [independent audit follow-up](AUDIT-FOLLOWUP-2026-12-17.md) covers
+the latest pin, remote-peer checks, lock isolation and recovery faults.
+
 See the [final pin regression and security findings](PINNED-2026-12-17.md)
 for the corrected runtime and remaining limitations.
 
