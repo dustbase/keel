@@ -1,5 +1,8 @@
 # Disposable-VM release acceptance
 
+The [ARM64 candidate review](RC-2026-12-17.md) covers installer, accounts,
+interrupted preparation, timing and recovery on both LTS releases.
+
 Status: **Ubuntu 24.04/26.04 release acceptance remains pending**. Exploratory
 checks ran in an explicitly authorized UTM Ubuntu 26.10 VM; see the
 [2026-11-16 results and limits](UTM-2026-11-16.md) and the subsequent
