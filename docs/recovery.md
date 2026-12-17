@@ -30,7 +30,24 @@ transaction format 2, which requires its configure operation marker; security-on
 format 1 transactions remain recoverable. Intent snapshots are restored byte for
 byte, preserving their recorded preparation digest.
 
-Lifecycle:
+## After a runtime update, rollback or UFW package change
+
+Runtime upgrades and SSH/UFW rollback invalidate confirmation. Reconnect from
+a separate client, run `keel verify` and `keel secure` in that same connection,
+then `keel confirm` in a fresh connection if changes were applied. Do this
+before configuring services or adding a Docker guard. A guard-only rollback
+retains the previous SSH/UFW confirmation.
+
+A package update may change the SSH/UFW fingerprint, including rule files
+under `/etc/ufw` and verbose UFW status. Keel refuses to adopt the difference
+automatically. From independent recovery access, review `sudo keel doctor`,
+`sudo ufw show added`, package logs and the affected files against trusted
+backups. Restore only independently verified unintended changes. Never
+overwrite the saved digest to silence a mismatch. If the new policy is
+intentional and the mismatch persists, manage it manually pending a reviewed
+migration. There is no automatic re-baseline command.
+
+## Transaction lifecycle
 
 ```
 backing_up -> backed_up -> armed -> applying -> awaiting_confirmation -> committed
@@ -46,7 +63,10 @@ restrictive write, the phase is persisted as applying. Errors and catchable sign
 attempt immediate recovery. SIGKILL/connection loss cannot always run a shell trap;
 the independent five-minute timer remains armed. The boot-enabled
 `keel-recovery.service` handles unfinished transactions on the next boot, including
-when the transient timer no longer exists.
+when the transient timer no longer exists. Recovery is ordered after Docker
+when both are scheduled. A hung evidence probe is time-limited and drops its
+copy of the mutation lock. These controls cannot bound kernel I/O stalls,
+VM suspension or services that never finish starting.
 
 Recovery validates/restores SSH, restores the entire UFW directory and
 `/etc/default/ufw`, and restores UFW's original enabled/disabled status. If SSH is

@@ -14,6 +14,15 @@ privileged SSH server process. Local shells, unrelated tmux/screen servers, and
 unsupported launchers fail closed. Actual sudo execution proves permission;
 membership in a group alone is insufficient.
 
+Use a separate client for verification and confirmation. Keel rejects
+loopback, link-local and host-owned source addresses, unavailable route data
+and mismatches between the selected path, destination interface and return
+route. Tailnet proof also requires a peer address in the local daemon's
+running network map. Subnet-routed clients and asymmetric routing can fail
+these checks. NAT hairpinning or a proxy that rewrites the source to an
+external address can hide the true origin. Keep console access and test the
+real administrative path independently.
+
 For OpenSSH, the accepted connection must belong to a root sshd ancestor with an
 established kernel TCP socket. Its trusted journald records (`_PID`, `_UID=0`,
 `_EXE`, current boot) must show `Accepted publickey` for the administrator and the
@@ -27,7 +36,10 @@ ancestry, parented by the root systemd tailscaled daemon, directly or through it
 per-connection SSH monitor. It reads connection metadata from that privileged
 server-created process, checks the selected administrator against a matching
 trusted daemon `ssh-conn-…: handling conn: SOURCE->USER@DESTINATION` journal event,
-and checks that Tailscale SSH is enabled. The earliest matching connection event
+and checks that Tailscale SSH is enabled. Duplicate connection fields are
+refused. The environment adapter requires a subsequent session-start event
+for the same connection ID. The PTY adapter links the session to the
+privileged login terminal. The earliest matching connection event
 supplies the age, so a new multiplexed session is not treated as new authentication.
 If a source/destination tuple was reused during the same daemon lifetime, Keel
 conservatively uses the oldest matching event; reconnect with a different tuple.
