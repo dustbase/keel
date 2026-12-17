@@ -1003,7 +1003,8 @@ test_concurrency() {
   (
     keel_lock
     # shellcheck disable=SC2016 # PID and argument belong to the child.
-    keel_bounded 10s sh -c 'echo "$$" > "$1"; exec sleep 8' sh "$scratch/child"
+    keel_bounded 10s sh -c 'echo "$$" > "$1"; exec sleep 8' sh "$scratch/child" |
+      keel_bounded 10s cat
   ) &
   coordinator=$!
   for _i in {1..100}; do [[ ! -s "$scratch/child" ]] || break; sleep 0.02; done
@@ -1015,6 +1016,8 @@ test_concurrency() {
   flock -w 1 "$KEEL_STATE/lock" true || fail 'Orphan retained lock.'
   kill "$child" 2>/dev/null || true
   keel_lock
+  keel_bounded 2s true
+  if flock -n "$KEEL_STATE/lock" true; then fail 'Probe released owner lock.'; fi
   exec {KEEL_LOCK_FD}>&-
 }
 test_tailscale_pty() {

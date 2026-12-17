@@ -9,11 +9,20 @@ KEEL_CONFIG_VERSION=1
 KEEL_FIELDS=(KEEL_CONFIG_VERSION KEEL_HOST KEEL_ADMIN KEEL_TS KEEL_TS_MODE KEEL_PROFILE KEEL_CUSTOM)
 # Only the coordinating shell should own the lock. A killed coordinator
 # must not leave a stalled evidence probe holding recovery hostage.
-unset KEEL_LOCK_FD
-keel_bounded() (
-  if [[ -n "${KEEL_LOCK_FD:-}" ]]; then exec {KEEL_LOCK_FD}>&- || exit 1; fi
-  exec timeout --kill-after=2s "$@"
-)
+unset KEEL_LOCK_FD KEEL_LOCK_OWNER
+keel_bounded() {
+  # A pipeline or command substitution has its own waiting shell. Drop its
+  # copy too. In the owner, redirect only for the duration of the child.
+  if [[ -n "${KEEL_LOCK_FD:-}" ]]; then
+    if [[ "$BASHPID" == "$KEEL_LOCK_OWNER" ]]; then
+      timeout --kill-after=2s "$@" {KEEL_LOCK_FD}>&-
+      return
+    fi
+    exec {KEEL_LOCK_FD}>&- || return 1
+    unset KEEL_LOCK_FD
+  fi
+  timeout --kill-after=2s "$@"
+}
 keel_ss() { keel_bounded 5s ss "$@"; }
 keel_journal() { keel_bounded 12s journalctl "$@"; }
 keel_ts() { keel_bounded 8s tailscale --socket=/var/run/tailscale/tailscaled.sock "$@"; }
@@ -132,7 +141,8 @@ keel_lock() {
   keel_setup_dirs
   keel_trusted_path "$KEEL_STATE" || keel_die 'Untrusted state directory.'
   [[ ! -L "$KEEL_STATE/lock" ]] || keel_die 'Unsafe lock file.'
-  exec {KEEL_LOCK_FD}>"$KEEL_STATE/lock"
+  KEEL_LOCK_OWNER="$BASHPID"
+  exec {KEEL_LOCK_FD}>"$KEEL_STATE/lock" || return 1
   flock -w 15 "$KEEL_LOCK_FD" || keel_die 'Another Keel operation is running; retry shortly.'
 }
 keel_atomic_write() {
