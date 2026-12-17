@@ -27,6 +27,22 @@ keel_append_key() {
   fi
   printf '%s\n' "$entry" >> "$dest"
 }
+keel_account_keys() {
+  local user="$1" path="$2" action="$3"
+  # Keep checks and reads under the owner UID. Bound a race with a FIFO.
+  # shellcheck disable=SC2016
+  runuser -u "$user" -- timeout --kill-after=2s 5s sh -c '
+    set -eu
+    test ! -L "${1%/*}" && test ! -L "$1" || exit 1
+    if test ! -e "$1"; then test "$2" = copy; exit; fi
+    test -f "$1"
+    case "$2" in
+      display) exec ssh-keygen -lf "$1" ;;
+      copy) exec cat "$1" ;;
+      *) exit 1 ;;
+    esac
+  ' sh "$path" "$action"
+}
 keel_key_display() {
   if ! ssh-keygen -lf "$1" 2>/dev/null; then echo '(no usable public keys)'; fi
 }
@@ -52,12 +68,8 @@ keel_keys_setup() (
   source_keys="$(mktemp)" || keel_die 'Cannot create original-key staging file.'
   chmod 600 "$stage" "$source_keys" || keel_die 'Cannot protect key staging files.'
   # Read/write user-controlled paths with that user's privileges, never root.
-  if runuser -u "$admin" -- test -e "$admin_home/.ssh/authorized_keys"; then
-    runuser -u "$admin" -- cat "$admin_home/.ssh/authorized_keys" > "$stage" || keel_die 'Cannot read destination keys.'
-  fi
-  if runuser -u "$original" -- test -e "$original_home/.ssh/authorized_keys"; then
-    runuser -u "$original" -- cat "$original_home/.ssh/authorized_keys" > "$source_keys" || keel_die 'Cannot read original keys.'
-  fi
+  keel_account_keys "$admin" "$admin_home/.ssh/authorized_keys" copy > "$stage" || keel_die 'Cannot read destination keys.'
+  keel_account_keys "$original" "$original_home/.ssh/authorized_keys" copy > "$source_keys" || keel_die 'Cannot read original keys.'
   echo "Original account keys ($original):"; keel_key_display "$source_keys"
   echo "Destination account keys ($admin):"; keel_key_display "$stage"
   echo 'Original valid entries will be copied verbatim, including key restrictions.'

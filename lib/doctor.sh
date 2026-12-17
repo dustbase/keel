@@ -2,7 +2,7 @@
 # Diagnostics describe local observations, never an external security guarantee.
 keel_docker_query() {
   # Never follow a caller's remote Docker context or DOCKER_HOST.
-  timeout --kill-after=2s 15s env -u DOCKER_HOST -u DOCKER_CONTEXT \
+  keel_bounded 15s env -u DOCKER_CONFIG -u DOCKER_HOST -u DOCKER_CONTEXT \
     -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH docker --host unix:///var/run/docker.sock "$@"
 }
 keel_docker_binding() {

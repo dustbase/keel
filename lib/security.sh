@@ -41,6 +41,7 @@ keel_reconnect_help() {
   local action="$1" target="${KEEL_LOCAL_IP:-}" port="${KEEL_LOCAL_PORT:-22}" reconnect
   local ip_target data names short full fallback=''
   local -a args=(ssh -o ControlMaster=no -o ControlPath=none)
+  case "${target,,}" in 127.*|::1|::ffff:127.*|169.254.*|fe[89ab]*:*) return 1 ;; esac
   [[ "$action" == verify || "$action" == confirm ]] || return 1
   keel_valid_user "$KEEL_ADMIN" || return 1
   if [[ ! "$target" =~ ^[0-9a-fA-F:.]+$ ]]; then
@@ -127,13 +128,13 @@ keel_apply_security() {
   keel_write_ssh || return 1
   keel_ssh_check || return 1
   keel_systemctl reload ssh.service || return 1
-  keel_ufw default deny incoming || return 1
-  keel_ufw default allow outgoing || return 1
   # Install the replacement management/service access before removing obsolete
   # Keel-owned rules. Never disable/reset an active firewall during a transition.
   while read -r scope rule extra; do
     [[ -z "$extra" ]] && keel_ufw_rule add "$scope" "$rule" || return 1
   done <<< "$desired"
+  keel_ufw default deny incoming || return 1
+  keel_ufw default allow outgoing || return 1
   if [[ -f "$KEEL_STATE/managed-rules" ]]; then
     while read -r scope rule extra; do
       [[ -z "$extra" ]] || return 1
@@ -313,7 +314,7 @@ keel_enable_tailscale_ssh() {
   local boundary
   boundary="$(keel_record_boundary)" || return 1
   keel_atomic_write "$KEEL_STATE/prepared" "$boundary" || return 1
-  tailscale set --ssh || {
+  keel_ts set --ssh || {
     keel_warn 'Tailscale SSH enable did not complete normally; its state may have changed. Keep recovery access and inspect the server state before retrying. Verification was invalidated.'
     return 1
   }

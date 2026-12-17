@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # Dollar variables in keel_json filters belong to jq.
 # Server-side connection evidence. No caller-provided SSH_* value is trusted.
 keel_proc_exe() { readlink -f "/proc/$1/exe"; }
 keel_proc_args() { cat "/proc/$1/cmdline"; }
@@ -6,7 +7,7 @@ keel_proc_environment() { cat "/proc/$1/environ"; }
 keel_proc_parent() { awk '/^PPid:/ {print $2}' "/proc/$1/status"; }
 keel_proc_root() { [[ "$(awk '/^Uid:/ {print $2 ":" $3 ":" $4}' "/proc/$1/status")" == 0:0:0 ]]; }
 keel_proc_cgroup() { cat "/proc/$1/cgroup"; }
-keel_loginctl() { timeout --kill-after=5s 15s /usr/bin/loginctl "$@"; }
+keel_loginctl() { keel_bounded 15s /usr/bin/loginctl "$@"; }
 keel_proc_start() {
   local stat
   stat="$(cat "/proc/$1/stat")" || return 1
@@ -24,12 +25,13 @@ keel_endpoint() {
 }
 keel_openssh_evidence() {
   local pid="$1" exe="$2" line local_endpoint peer_endpoint _unused logs
-  local found=0
+  local found=0 sockets
+  sockets="$(keel_ss -Htnp state established)" || return 1
   while IFS= read -r line; do
     [[ "$line" == *"pid=$pid,"* ]] || continue
     (( found += 1 ))
     read -r _unused _unused local_endpoint peer_endpoint _unused <<< "$line"
-  done < <(ss -Htnp state established)
+  done <<< "$sockets"
   (( found == 1 )) || return 1
   keel_endpoint "$local_endpoint" KEEL_LOCAL || return 1
   keel_endpoint "$peer_endpoint" KEEL_REMOTE || return 1
@@ -37,8 +39,8 @@ keel_openssh_evidence() {
   [[ "$KEEL_CONNECTION_START" =~ ^[0-9]+$ ]] || return 1
   # Trusted journald fields and monotonic timestamps bind the message to this
   # live root sshd process, rejecting records from a previous use of its PID.
-  logs="$(journalctl -q -b --no-pager -o json "_PID=$pid" '_UID=0' "_EXE=$exe")" || return 1
-  jq -es --arg prefix "Accepted publickey for $KEEL_ADMIN from $KEEL_REMOTE_IP port $KEEL_REMOTE_PORT ssh2:" \
+  logs="$(keel_journal -q -b --no-pager -o json "_PID=$pid" '_UID=0' "_EXE=$exe")" || return 1
+  keel_json -es --arg prefix "Accepted publickey for $KEEL_ADMIN from $KEEL_REMOTE_IP port $KEEL_REMOTE_PORT ssh2:" \
     --argjson start "$KEEL_CONNECTION_START" --argjson hz "$(getconf CLK_TCK)" '
       any(.[]; ((.MESSAGE | type) == "string") and
         (.MESSAGE | startswith($prefix)) and
@@ -48,13 +50,16 @@ keel_openssh_evidence() {
 }
 # Stable adapter for the upstream ssh-conn log format; unknown formats fail closed.
 keel_tailscale_journal() {
-  jq -rs --arg suffix "$1" --argjson hz "$2" '
+  keel_json -rs --arg suffix "$1" --argjson hz "$2" '
 
-    [.[] | select((.MESSAGE | type) == "string") |
-      select(.MESSAGE | endswith($suffix)) |
+    [.[] | select((.MESSAGE | type) == "string")] as $events |
+    [$events[] | select(.MESSAGE | endswith($suffix)) |
       {id: (.MESSAGE | capture("(?<id>ssh-conn-[0-9]{8}T[0-9]{6}-[a-f0-9]+): handling conn: ").id),
        ticks: ((.__MONOTONIC_TIMESTAMP | tonumber) * $hz / 1000000 | floor)}] |
-    sort_by(.ticks) | if length > 0 then .[0] | "\(.id) \(.ticks)" else empty end
+    sort_by(.ticks) | if length > 0 then .[0] as $first |
+      select(any($events[]; (.MESSAGE | startswith($first.id + ": starting session: sess-")) and
+        ((.__MONOTONIC_TIMESTAMP | tonumber) * $hz / 1000000 >= $first.ticks))) |
+      $first | "\(.id) \(.ticks)" else empty end
   '
 }
 # login clears its own environment on recent Ubuntu. Recover the terminal only
@@ -88,7 +93,7 @@ keel_tailscale_login_tty() {
 # The PTY comes from logind, not user argv/environment. Require a unique launch
 # near login birth, so recycled terminals or ambiguous records cannot authorize.
 keel_tailscale_pty_journal() {
-  jq -ers --arg tty "$1" --arg admin "$2" --arg uid "$3" --arg daemon "$4" \
+  keel_json -ers --arg tty "$1" --arg admin "$2" --arg uid "$3" --arg daemon "$4" \
     --argjson birth "$5" --argjson hz "$6" '
     def ticks: (.__MONOTONIC_TIMESTAMP | tonumber) * $hz / 1000000 | floor;
     [.[] | select((.MESSAGE | type) == "string") | {message:.MESSAGE, ticks:ticks}] as $events |
@@ -143,11 +148,14 @@ keel_tailscale_evidence() {
   daemon_start="$(keel_proc_start "$parent")" || return 1
   login_start="$(keel_proc_start "$pid")" || return 1
   [[ "$daemon_start" =~ ^[0-9]+$ && "$login_start" =~ ^[0-9]+$ ]] || return 1
-  records="$(journalctl -q -b --no-pager -o json "_PID=$parent" '_UID=0' "_EXE=$daemon")" || return 1
+  records="$(keel_journal -q -b --no-pager -o json "_PID=$parent" '_UID=0' "_EXE=$daemon")" || return 1
   # This is the privileged server-created login environment, not the calling
   # user's SSH_CONNECTION. Unprivileged launchers and tmux fail ancestry checks.
   while IFS= read -r -d '' arg; do
-    [[ "$arg" != SSH_CONNECTION=* ]] || connection="${arg#SSH_CONNECTION=}"
+    [[ "$arg" == SSH_CONNECTION=* ]] || continue
+    [[ -z "$connection" ]] || return 1
+    connection="${arg#SSH_CONNECTION=}"
+    [[ -n "$connection" && "$connection" != *$'\n'* ]] || return 1
   done < <(keel_proc_environment "$pid")
   local remote_ip remote_port local_ip local_port extra
   if [[ -z "$connection" ]]; then
@@ -176,7 +184,7 @@ keel_tailscale_evidence() {
     read -r KEEL_CONNECTION_ID KEEL_CONNECTION_START extra <<< "$result"
   fi
   [[ "$KEEL_LOCAL_PORT" == 22 ]] && keel_is_tailscale_ip "$KEEL_LOCAL_IP" || return 1
-  tailscale debug prefs | jq -e '.RunSSH == true' >/dev/null || return 1
+  keel_ts debug prefs | keel_json -e '.RunSSH == true' >/dev/null || return 1
   [[ -n "$KEEL_CONNECTION_ID" && "$KEEL_CONNECTION_START" =~ ^[0-9]+$ && -z "$extra" ]] || return 1
   [[ "$(keel_proc_start "$pid")" == "$login_start" && "$(keel_proc_start "$parent")" == "$daemon_start" &&
      "$(keel_proc_parent "$pid")" == "${monitor:-$parent}" ]] && keel_proc_root "$pid" || return 1
@@ -204,12 +212,12 @@ keel_session_evidence() {
   return 1
 }
 keel_tailscale_status_json() {
-  timeout --kill-after=1s 3s tailscale --socket=/var/run/tailscale/tailscaled.sock status --json
+  keel_ts status --json
 }
 # Advisory display only. A name never replaces connection/authentication proof.
 # With an IP argument, require metadata for this same proven destination address.
 keel_magicdns_names() {
-  jq -er --arg ip "${2:-}" '
+  keel_json -er --arg ip "${2:-}" '
     def dns:
       type == "string" and length <= 253 and
       (split(".") | length >= 2 and all(.[];
@@ -228,11 +236,35 @@ keel_magicdns_names() {
 }
 keel_tailscale_ssh_state() {
   local prefs state
-  prefs="$(tailscale debug prefs)" || { printf 'unknown\n'; return 0; }
-  state="$(jq -er 'if .RunSSH == true then "enabled" elif .RunSSH == false then "disabled" else error("Unknown RunSSH state") end' <<< "$prefs")" || {
+  prefs="$(keel_ts debug prefs)" || { printf 'unknown\n'; return 0; }
+  state="$(keel_json -er 'if .RunSSH == true then "enabled" elif .RunSSH == false then "disabled" else error("Unknown RunSSH state") end' <<< "$prefs")" || {
     printf 'unknown\n'; return 0;
   }
   printf '%s\n' "$state"
+}
+keel_addresses() { keel_bounded 5s ip -j address show; }
+keel_route() { keel_bounded 5s ip -j route get "$1"; }
+keel_remote_peer() {
+  local peer="${KEEL_REMOTE_IP#::ffff:}" route addresses
+  [[ "$peer" =~ ^[0-9a-fA-F:.]+$ && "$peer" != "${KEEL_LOCAL_IP#::ffff:}" ]] || return 1
+  case "${peer,,}" in 127.*|::1|::|0.0.0.0|169.254.*|fe[89ab]*:*) return 1 ;; esac
+  addresses="$(keel_addresses)" || return 1
+  keel_json -e --arg peer "$peer" --arg dst "$KEEL_LOCAL_IP" --arg ts "$KEEL_TS" '
+    ([.[].addr_info[].local] | index($peer) == null) and
+    ([.[] | select(any(.addr_info[]; .local == $dst)) | .ifname] |
+      length == 1 and ((.[0] == "tailscale0") == ($ts == "yes")))
+  ' <<< "$addresses" >/dev/null || return 1
+  route="$(keel_route "$peer")" || return 1
+  keel_json -e --arg ts "$KEEL_TS" '
+    length == 1 and (.[0] | (.type // "unicast") == "unicast" and
+      (.dev | type == "string" and length > 0 and . != "lo") and
+      ((.dev == "tailscale0") == ($ts == "yes")))
+  ' <<< "$route" >/dev/null || return 1
+  if [[ "$KEEL_TS" == yes ]]; then
+    keel_tailscale_status_json | keel_json -e --arg peer "$peer" '
+      .BackendState == "Running" and any(.Peer[].TailscaleIPs[]; . == $peer)
+    ' >/dev/null || return 1
+  fi
 }
 keel_verify_identity() {
   keel_load_config
@@ -252,10 +284,9 @@ keel_verify_identity() {
     fi
     keel_die 'Cannot prove OpenSSH public-key authentication for this administrator. Reconnect without multiplexing using an authorized key; trusted journald publickey records and a supported sshd process are required. See docs/security.md.'
   fi
+  keel_remote_peer || keel_die 'Cannot prove a distinct remote peer on the selected path. Connect from a separate client machine.'
   if [[ "$KEEL_TS" == yes ]]; then
     keel_is_tailscale_ip "$KEEL_LOCAL_IP" || keel_die "Connect through this host's Tailscale address."
-  elif keel_is_tailscale_ip "$KEEL_LOCAL_IP"; then
-    keel_die 'Public OpenSSH was selected; verify through the public path or select Tailscale in init.'
   fi
   [[ "$KEEL_CONNECTION_START" =~ ^[0-9]+$ ]] || keel_die 'Invalid connection evidence.'
 }

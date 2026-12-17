@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-keel_sshd() { timeout --kill-after=5s 15s /usr/sbin/sshd "$@"; }
+keel_sshd() { keel_bounded 15s /usr/sbin/sshd "$@"; }
 keel_ssh_layout_file() {
   local file="$1" line trimmed keyword
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -16,7 +16,7 @@ keel_ssh_layout_file() {
 keel_ssh_service_active() {
   if keel_systemctl is-active --quiet ssh.service; then return 0; fi
   if keel_systemctl is-active --quiet ssh.socket; then
-    keel_warn 'ssh.socket is active but ssh.service is not confirmed running. Tailscale SSH does not activate OpenSSH. Review the listener and start ssh.service from a recovery console before retrying.'
+    keel_warn 'ssh.socket is active but ssh.service is not confirmed running. Tailscale SSH does not activate OpenSSH. Review the listener, then run sudo systemctl start ssh.service from your existing administrator session or recovery console before retrying.'
   fi
   return 1
 }
@@ -60,13 +60,18 @@ keel_ssh_check() {
   done
 }
 keel_listener_check() {
-  local line state _unused endpoint found=1
+  local line state _unused endpoint found=1 sockets address
+  sockets="$(keel_ss -Hltn)" || return 1
   while IFS= read -r line; do
     # ss -l includes State before Recv-Q, Send-Q, and the local endpoint.
     read -r state _unused _unused endpoint _unused <<< "$line"
     [[ "$state" == LISTEN ]] || continue
-    [[ "${endpoint##*:}" != "$KEEL_LOCAL_PORT" ]] || found=0
-  done < <(ss -Hltn)
+    [[ "${endpoint##*:}" == "$KEEL_LOCAL_PORT" ]] || continue
+    address="${endpoint%:*}"
+    case "$address" in
+      '*'|'[::]'|0.0.0.0|"$KEEL_LOCAL_IP"|"[$KEEL_LOCAL_IP]") found=0 ;;
+    esac
+  done <<< "$sockets"
   return "$found"
 }
 keel_write_ssh() {
@@ -74,5 +79,5 @@ keel_write_ssh() {
   tmp="$(mktemp /etc/ssh/sshd_config.d/.keel.XXXXXX)" || return 1
   printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
     'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$tmp" || return 1
-  chmod 644 "$tmp" && mv -fT "$tmp" "$KEEL_SSH_DROPIN"
+  chmod 644 "$tmp" && sync -f "$tmp" && mv -fT "$tmp" "$KEEL_SSH_DROPIN" && sync -f "${KEEL_SSH_DROPIN%/*}"
 }

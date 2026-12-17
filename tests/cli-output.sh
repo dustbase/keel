@@ -64,12 +64,12 @@ apt-config() {
   printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' \
     'APT::Periodic::Unattended-Upgrade "1";' 'Unattended-Upgrade::Automatic-Reboot "false";'
 }
-tailscale() {
+tailscale() { fail "Unexpected direct Tailscale command."; }
+keel_ts() {
   [[ "$*" == 'debug prefs' ]] || fail 'Unexpected Tailscale query.'
   printf '{"RunSSH":false}\n'
 }
-timeout() {
-  [[ "$*" == *'tailscale --socket=/var/run/tailscale/tailscaled.sock status --json' ]] || fail 'Unexpected timed command.'
+keel_tailscale_status_json() {
   cat "$scratch/tailscale"
 }
 keel_docker_doctor() { keel_ui_section Docker; keel_ui_status INFO 'Docker fixture; no engine contacted.'; }

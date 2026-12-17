@@ -7,9 +7,20 @@ KEEL_BACKUP=/var/backups/keel
 KEEL_SSH_DROPIN=/etc/ssh/sshd_config.d/05-keel.conf
 KEEL_CONFIG_VERSION=1
 KEEL_FIELDS=(KEEL_CONFIG_VERSION KEEL_HOST KEEL_ADMIN KEEL_TS KEEL_TS_MODE KEEL_PROFILE KEEL_CUSTOM)
+# Only the coordinating shell should own the lock. A killed coordinator
+# must not leave a stalled evidence probe holding recovery hostage.
+unset KEEL_LOCK_FD
+keel_bounded() (
+  if [[ -n "${KEEL_LOCK_FD:-}" ]]; then exec {KEEL_LOCK_FD}>&- || exit 1; fi
+  exec timeout --kill-after=2s "$@"
+)
+keel_ss() { keel_bounded 5s ss "$@"; }
+keel_journal() { keel_bounded 12s journalctl "$@"; }
+keel_ts() { keel_bounded 8s tailscale --socket=/var/run/tailscale/tailscaled.sock "$@"; }
+keel_json() { keel_bounded 8s jq "$@"; }
 # Bound calls inside the recovery window; the independent timer shares our lock.
-keel_systemctl() { timeout --kill-after=5s 30s /usr/bin/systemctl "$@"; }
-keel_ufw() { timeout --kill-after=5s 30s /usr/sbin/ufw "$@"; }
+keel_systemctl() { keel_bounded 30s /usr/bin/systemctl "$@"; }
+keel_ufw() { keel_bounded 30s /usr/sbin/ufw "$@"; }
 keel_ui_color() { [[ -t 1 && "${TERM:-dumb}" != dumb && "${NO_COLOR+x}" != x ]]; }
 # Human presentation only. Never use these helpers in evidence/state/digest data.
 keel_ui_emit() {
@@ -211,9 +222,10 @@ keel_ticks() {
   awk -v u="$uptime" -v h="$hz" 'BEGIN {printf "%.0f\n", u*h}'
 }
 keel_is_tailscale_ip() {
-  local ip
+  local ip addresses
   command -v tailscale >/dev/null || return 1
-  while IFS= read -r ip; do [[ "$1" == "$ip" ]] && return 0; done < <(tailscale ip 2>/dev/null)
+  addresses="$(keel_ts ip 2>/dev/null)" || return 2
+  while IFS= read -r ip; do [[ "$1" == "$ip" ]] && return 0; done <<< "$addresses"
   return 1
 }
 keel_install_self() {

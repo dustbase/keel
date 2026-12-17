@@ -2,13 +2,13 @@
 # Optional host-port guard. No Docker bridge, WAN or container addresses in policy.
 KEEL_GUARD_FILE=/etc/keel/docker-guard.nft
 KEEL_GUARD_HOOK=/etc/systemd/system/docker.service.d/90-keel-guard.conf
-keel_nft() { timeout --kill-after=2s 10s /usr/sbin/nft "$@"; }
+keel_nft() { keel_bounded 10s /usr/sbin/nft "$@"; }
 
 keel_docker_filter_rules() {
-  timeout --kill-after=2s 10s "/usr/sbin/$1" -t filter
+  keel_bounded 10s "/usr/sbin/$1" -t filter
 }
 keel_guard_interface() {
-  timeout 5s ip -j address show dev tailscale0 |
+  keel_bounded 5s ip -j address show dev tailscale0 |
     jq -e --arg ip "$KEEL_LOCAL_IP" 'any(.[].addr_info[]; .local == $ip)' >/dev/null
 }
 keel_guard_ports() {

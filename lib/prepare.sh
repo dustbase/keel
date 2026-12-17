@@ -31,7 +31,7 @@ keel_init() {
   echo "Current account: $old_user"
   echo "Current hostname: $old_host"
   echo "Current authorized keys:"
-  keel_key_display "$(getent passwd "$old_user" | cut -d: -f6)/.ssh/authorized_keys"
+  keel_account_keys "$old_user" "$(getent passwd "$old_user" | cut -d: -f6)/.ssh/authorized_keys" display 2>/dev/null || echo '(no readable public keys)'
 
   read -r -p "New hostname [$old_host]: " name
   KEEL_HOST="${name:-$old_host}"
@@ -87,6 +87,7 @@ keel_init() {
   keel_ui_section 'Preparation plan'
   keel_ui_field Hostname "$KEEL_HOST"
   keel_ui_field Administrator "$KEEL_ADMIN"
+  keel_ui_field 'Sudo access' "Grant or retain sudo membership for $KEEL_ADMIN"
   keel_ui_field Tailscale "$KEEL_TS"
   keel_ui_field 'SSH authentication' "$(keel_access_label "$KEEL_TS" "$KEEL_TS_MODE")"
   keel_ui_field 'Application profile' "$KEEL_PROFILE"

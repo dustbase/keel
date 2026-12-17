@@ -163,6 +163,10 @@ test_key_staging() {
     if [[ -f "$scratch/fail-second" && "$count" == 2 ]]; then return 1; fi
     command mktemp "$scratch/key-tmp/entry.XXXXXX"
   }
+  mkfifo "$scratch/fifo"
+  ln -s "$scratch/one.pub" "$scratch/alias"
+  expect_fail keel_account_keys admin "$scratch/fifo" copy
+  expect_fail keel_account_keys admin "$scratch/alias" copy
   # Empty input refuses preparation without leaving either staging file behind.
   expect_fail keel_keys_setup original admin < /dev/null
   [[ -z "$(find "$scratch/key-tmp" -mindepth 1 -print -quit)" ]] || fail 'Aborted key entry leaked staging files.'
@@ -241,8 +245,8 @@ test_verify_boundary() {
 }
 test_openssh_evidence() {
   KEEL_ADMIN="admin"
-  ss() { echo '0 0 203.0.113.2:2222 198.51.100.1:43210 users:(("sshd",pid=80,fd=4))'; }
-  journalctl() {
+  keel_ss() { echo '0 0 203.0.113.2:2222 198.51.100.1:43210 users:(("sshd",pid=80,fd=4))'; }
+  keel_journal() {
     printf '%s\n' "$*" > "$scratch/journal-query"
     cat "$scratch/journal"
   }
@@ -267,13 +271,13 @@ test_tailscale_evidence() {
   # Exercise the actual journal parser separately from privileged /proc ancestry.
   local result
   result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"1000000"}' \
-    '{"MESSAGE":"ssh-conn-20261114T120100-aacc: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"3000000"}' |
+    '{"MESSAGE":"ssh-conn-20261114T120100-aacc: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"3000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: 100.64.0.1:43210->admin@100.64.0.2:22' 100)"
   assert_eq "$result" 'ssh-conn-20261114T120000-aabb 100'
-  result="$(printf '%s\n' '{"MESSAGE":"access granted","__MONOTONIC_TIMESTAMP":"1000000"}' |
+  result="$(printf '%s\n' '{"MESSAGE":"access granted","__MONOTONIC_TIMESTAMP":"1000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: 100.64.0.1:43210->admin@100.64.0.2:22' 100)"
   assert_eq "$result" ''
-  result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22","__MONOTONIC_TIMESTAMP":"2000000"}' |
+  result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22","__MONOTONIC_TIMESTAMP":"2000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22' 100)"
   assert_eq "$result" 'ssh-conn-20261114T120000-aabb 200'
   expect_fail keel_tailscale_evidence "$BASHPID"
@@ -300,8 +304,8 @@ test_tailscale_evidence() {
   keel_proc_start() { if [[ "$1" == 200 ]]; then echo 100; else echo 1100; fi; }
   keel_systemctl() { echo 200; }
   keel_is_tailscale_ip() { [[ "$1" == 100.64.0.2 ]]; }
-  tailscale() { if [[ "$ssh_enabled" == yes ]]; then echo '{"RunSSH":true}'; else echo '{"RunSSH":false}'; fi; }
-  journalctl() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; }
+  keel_ts() { if [[ "$ssh_enabled" == yes ]]; then echo '{"RunSSH":true}'; else echo '{"RunSSH":false}'; fi; }
+  keel_journal() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}'; }
   keel_tailscale_evidence 100
   assert_eq "$KEEL_CONNECTION_START" 1000
   assert_eq "$KEEL_LOCAL_PORT" 22
@@ -309,6 +313,14 @@ test_tailscale_evidence() {
   keel_tailscale_evidence 100
   helper_kind=ssh
   keel_tailscale_evidence 100
+  (
+    keel_proc_environment() { printf '%s\0' 'SSH_CONNECTION=other' 'SSH_CONNECTION=100.64.0.1 43210 100.64.0.2 22'; }
+    expect_fail keel_tailscale_evidence 100
+  )
+  (
+    keel_journal() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; }
+    expect_fail keel_tailscale_evidence 100
+  )
   # Observed Tailscale 1.104.7 layout: the ssh helper has dropped to the
   # administrator UID, beneath a root ssh-monitor. Its environment is not proof.
   keel_proc_root() { [[ "$1" != 100 ]]; }
@@ -373,7 +385,7 @@ test_ssh_checks() {
   (
     keel_systemctl() { [[ "$3" == ssh.socket ]]; }
     expect_fail keel_ssh_service_active 2> "$scratch/socket-warning"
-    grep -q 'ssh.socket is active' "$scratch/socket-warning"
+    grep -q 'sudo systemctl start ssh.service' "$scratch/socket-warning"
     keel_systemctl() { [[ "$3" == ssh.service ]]; }
     keel_ssh_service_active
   )
@@ -406,16 +418,19 @@ test_ssh_checks() {
   expect_fail keel_ssh_check
 }
 test_listener() {
+  KEEL_LOCAL_IP=203.0.113.2
   KEEL_LOCAL_PORT=2222
-  ss() { echo 'LISTEN 0 4096 [::]:2222 [::]:*'; }
+  keel_ss() { echo 'LISTEN 0 4096 [::]:2222 [::]:*'; }
   keel_listener_check
-  ss() { echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'; }
+  keel_ss() { echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'; }
   keel_listener_check
+  keel_ss() { echo "LISTEN 0 4096 127.0.0.1:2222 0.0.0.0:*"; }
+  expect_fail keel_listener_check
   KEEL_LOCAL_PORT=22
   expect_fail keel_listener_check
-  ss() { echo 'LISTEN 0 22 127.0.0.53:53 0.0.0.0:*'; }
+  keel_ss() { echo 'LISTEN 0 22 127.0.0.53:53 0.0.0.0:*'; }
   expect_fail keel_listener_check
-  ss() { echo 'ESTAB 0 0 192.0.2.1:22 192.0.2.2:54321'; }
+  keel_ss() { echo 'ESTAB 0 0 192.0.2.1:22 192.0.2.2:54321'; }
   expect_fail keel_listener_check
   keel_endpoint '[2001:db8::1]:2222' KEEL_LOCAL
   assert_eq "$KEEL_LOCAL_IP" 2001:db8::1
@@ -461,20 +476,20 @@ test_scheduling() {
   fixture_config
   mock_host
   keel_backup_security
-  systemd-run() { return 1; }
+  keel_systemd_run() { return 1; }
   expect_fail keel_schedule_rollback
   keel_abort_unarmed
   [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Failed scheduling left pending state.'
   assert_eq "$(cat "$KEEL_TX/phase")" aborted
   keel_backup_security
-  systemd-run() { return 0; }
+  keel_systemd_run() { return 0; }
   keel_systemctl() { [[ "$1" != is-active ]]; }
   expect_fail keel_schedule_rollback
   keel_abort_unarmed
   [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Unverified timer left pending state.'
   keel_backup_security
   keel_systemctl() { return 0; }
-  systemd-run() { printf '%s\n' "$@" > "$scratch/timer-args"; }
+  keel_systemd_run() { printf '%s\n' "$@" > "$scratch/timer-args"; }
   keel_schedule_rollback
   grep -Fxq -- "--on-boot=$(( $(cat "$KEEL_TX/deadline") * 1000 / $(getconf CLK_TCK) ))ms" "$scratch/timer-args"
   keel_abort_unarmed
@@ -981,13 +996,26 @@ test_public_port() {
   grep -qx 'allow in on tailscale0 to any port 2222 proto tcp' "$scratch/ufw-commands"
 }
 test_concurrency() {
-  # Real flock, no host state: a second mutator cannot enter until release.
-  local fd
-  exec {fd}>"$scratch/lock"
-  flock -n "$fd"
-  if bash -c 'exec 9>"$1"; flock -n 9' bash "$scratch/lock"; then fail 'Concurrent lock succeeded.'; fi
-  exec {fd}>&-
-  bash -c 'exec 9>"$1"; flock -n 9' bash "$scratch/lock"
+  local child coordinator _i
+  keel_setup_dirs() { :; }
+  expect_fail keel_lock  # Untrusted /tmp ancestry, even when running as root.
+  mock_trust
+  (
+    keel_lock
+    # shellcheck disable=SC2016 # PID and argument belong to the child.
+    keel_bounded 10s sh -c 'echo "$$" > "$1"; exec sleep 8' sh "$scratch/child"
+  ) &
+  coordinator=$!
+  for _i in {1..100}; do [[ ! -s "$scratch/child" ]] || break; sleep 0.02; done
+  read -r child < "$scratch/child"
+  if flock -n "$KEEL_STATE/lock" true; then fail 'Concurrent lock succeeded.'; fi
+  kill -KILL "$coordinator"
+  wait "$coordinator" 2>/dev/null || true
+  kill -0 "$child"
+  flock -w 1 "$KEEL_STATE/lock" true || fail 'Orphan retained lock.'
+  kill "$child" 2>/dev/null || true
+  keel_lock
+  exec {KEEL_LOCK_FD}>&-
 }
 test_tailscale_pty() {
   fixture_config

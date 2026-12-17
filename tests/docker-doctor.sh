@@ -20,7 +20,7 @@ keel_nft() { cat "$scratch/nft"; }
 docker() { fail 'Unexpected real Docker invocation.'; }
 # Check the real transport wrapper before overriding its I/O.
 (
-  timeout() { printf '%s\n' "$@" > "$scratch/transport"; }
+  keel_bounded() { printf '%s\n' "$@" > "$scratch/transport"; }
   DOCKER_HOST=tcp://do-not-connect.invalid:2375 DOCKER_CONTEXT=remote keel_docker_query info
 )
 grep -qx 'unix:///var/run/docker.sock' "$scratch/transport"

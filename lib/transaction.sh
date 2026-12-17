@@ -26,10 +26,11 @@ keel_transaction_phase() { keel_atomic_write "$KEEL_TX/phase" "$1"; }
 keel_install_recovery() {
   local service=/etc/systemd/system/keel-recovery.service
   [[ ! -L "$service" ]] || return 1
-  cat > "$service" <<'UNIT'
+  local unit
+  unit="$(cat <<'UNIT'
 [Unit]
 Description=Recover an unfinished Keel security transaction
-After=network.target ssh.service ufw.service tailscaled.service
+After=network.target ssh.service ufw.service tailscaled.service docker.service
 [Service]
 Type=oneshot
 ExecStart=/opt/keel/bin/keel __recover-boot
@@ -38,6 +39,8 @@ RestartSec=15s
 [Install]
 WantedBy=multi-user.target
 UNIT
+)" || return 1
+  keel_atomic_write "$service" "$unit" || return 1
   chmod 644 "$service" && keel_systemctl daemon-reload && keel_systemctl enable keel-recovery.service
 }
 keel_backup_security() {
@@ -100,6 +103,7 @@ keel_snapshot_ssh_ufw() {
   esac
 }
 keel_timer_unit() { printf 'keel-rollback-%s' "$KEEL_TX_ID"; }
+keel_systemd_run() { keel_bounded 15s systemd-run "$@"; }
 keel_schedule_rollback() {
   local unit deadline hz now due
   unit="$(keel_timer_unit)"
@@ -112,7 +116,7 @@ keel_schedule_rollback() {
   (( deadline > now && deadline <= now + 300 * hz )) || return 1
   due=$((deadline * 1000 / hz))
   keel_systemctl is-enabled --quiet keel-recovery.service || return 1
-  systemd-run --quiet --unit="$unit" --on-boot="${due}ms" --timer-property=AccuracySec=1s \
+  keel_systemd_run --quiet --unit="$unit" --on-boot="${due}ms" --timer-property=AccuracySec=1s \
     --property=Restart=on-failure --property=RestartSec=15s \
     "$KEEL_TX/runtime/bin/keel" __rollback "$KEEL_TX_ID" || return 1
   keel_systemctl is-active --quiet "$unit.timer" || return 1
