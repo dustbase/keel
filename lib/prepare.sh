@@ -79,6 +79,11 @@ keel_init() {
   esac
 
   echo
+  if [[ -e "$KEEL_STATE/docker-guard" ]]; then
+    [[ "$KEEL_TS" == yes && "$KEEL_PROFILE" =~ ^(private|tunnel)$ ]] ||
+      keel_die 'Existing Docker guard requires Tailscale and a private or tunnel profile.'
+    keel_guard_check || keel_die 'Review Docker guard drift with sudo keel doctor first.'
+  fi
   keel_ui_section 'Preparation plan'
   keel_ui_field Hostname "$KEEL_HOST"
   keel_ui_field Administrator "$KEEL_ADMIN"
@@ -88,7 +93,7 @@ keel_init() {
   keel_ui_status INFO 'Current SSH access is retained during preparation. Restrictive changes happen only after verification.'
   keel_ui_status WARN 'Valid original-account keys will receive access to the destination administrator, which has sudo.'
   if command -v docker >/dev/null 2>&1; then
-    keel_warn 'Docker-published ports can bypass UFW; Keel does not manage Docker networking.'
+    keel_warn 'Docker-published ports can bypass UFW; review sudo keel doctor and the optional docker-guard command.'
   fi
   keel_yes "Apply preparation?" || exit 0
 
@@ -97,13 +102,7 @@ keel_init() {
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y \
     openssh-server sudo curl ca-certificates ufw unattended-upgrades jq iproute2 util-linux
-  cat > /etc/apt/apt.conf.d/20auto-upgrades <<'UPDATES'
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-UPDATES
-  cat > /etc/apt/apt.conf.d/99-keel-no-reboot <<'REBOOT'
-Unattended-Upgrade::Automatic-Reboot "false";
-REBOOT
+  keel_write_update_policy /etc/apt/apt.conf.d || keel_die 'Could not install APT update policy.'
   keel_updates_check || keel_die 'Effective APT configuration conflicts with security-update/no-reboot policy.'
   keel_systemctl enable --now apt-daily-upgrade.timer
   keel_install_recovery
@@ -154,8 +153,8 @@ REBOOT
   keel_save_config
   keel_atomic_write "$KEEL_STATE/tailscale-tag" "$ts_tag" || return 1
   keel_atomic_write "$KEEL_STATE/prepared" "$(keel_record_boundary)"
-  keel_atomic_write "$KEEL_STATE/preparation-status" complete
-  rm -f "$KEEL_STATE/verified" "$KEEL_STATE/secured"
+  rm -f "$KEEL_STATE/verified" "$KEEL_STATE/secured" || return 1
+  keel_atomic_write "$KEEL_STATE/preparation-status" complete || return 1
   keel_log "Preparation complete"
   keel_preparation_next_steps
 }
@@ -294,4 +293,17 @@ keel_updates_check() {
   grep -qx 'APT::Periodic::Update-Package-Lists "1";' <<< "$policy" &&
     grep -qx 'APT::Periodic::Unattended-Upgrade "1";' <<< "$policy" &&
     grep -qx 'Unattended-Upgrade::Automatic-Reboot "false";' <<< "$policy"
+}
+
+# apt-config is also run by unprivileged clients. Only these two generated,
+# non-secret policy files should be readable outside the root account.
+keel_write_update_policy() {
+  local dir="$1" updates reboot
+  updates="$dir/20auto-upgrades"
+  reboot="$dir/99-keel-no-reboot"
+  [[ ! -L "$updates" && ! -L "$reboot" ]] || return 1
+  keel_atomic_write "$updates" 'APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";' || return 1
+  keel_atomic_write "$reboot" 'Unattended-Upgrade::Automatic-Reboot "false";' || return 1
+  chmod 644 "$updates" "$reboot"
 }

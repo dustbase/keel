@@ -12,6 +12,14 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 reject() { if ( "$@" ); then fail "Unexpected success: $*"; fi; }
 ki_main --help | grep -q -- --init
 reject ki_main --not-an-option
+ki_check_command "$scratch/command" "$scratch/expected"
+echo foreign > "$scratch/command"
+reject ki_check_command "$scratch/command" "$scratch/expected"
+grep -qx foreign "$scratch/command"
+ln -sfn "$scratch/other" "$scratch/command"
+reject ki_check_command "$scratch/command" "$scratch/expected"
+ln -sfn "$scratch/expected" "$scratch/command"
+ki_check_command "$scratch/command" "$scratch/expected"
 mkdir "$scratch/state"
 ki_no_pending "$scratch/state"
 touch "$scratch/state/pending"
@@ -58,6 +66,13 @@ touch "$source_dir/lib/extra.sh"
 reject ki_validate_payload "$source_dir"
 printf 'PASS: installer exact runtime matching, missing/extra files and symlinks\n'
 rm "$source_dir/lib/extra.sh"
+printf '# source /lib/guard.sh\n' >> "$source_dir/bin/keel"
+reject ki_validate_payload "$source_dir"
+printf '# guard fixture\n' > "$source_dir/lib/guard.sh"
+ki_validate_payload "$source_dir"
+cp -a "$source_dir" "$scratch/guard-runtime"
+printf '# modified\n' >> "$scratch/guard-runtime/lib/guard.sh"
+reject ki_existing_matches "$source_dir" "$scratch/guard-runtime"
 
 # Exercise the actual publisher inside a conditional, where Bash disables errexit.
 for failure in directories entrypoint modules interrupted; do

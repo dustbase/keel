@@ -13,6 +13,13 @@ keel_ssh_layout_file() {
     esac
   done
 }
+keel_ssh_service_active() {
+  if keel_systemctl is-active --quiet ssh.service; then return 0; fi
+  if keel_systemctl is-active --quiet ssh.socket; then
+    keel_warn 'ssh.socket is active but ssh.service is not confirmed running. Tailscale SSH does not activate OpenSSH. Review the listener and start ssh.service from a recovery console before retrying.'
+  fi
+  return 1
+}
 keel_ssh_preflight() {
   local file line
   [[ -d /etc/ssh/sshd_config.d && -f /etc/ssh/sshd_config ]] || return 1
@@ -31,7 +38,7 @@ keel_ssh_preflight() {
   fi
   line="$(keel_systemctl show ssh.service -p ExecStart --value)" || return 1
   [[ "$line" == *'/usr/sbin/sshd'* && ! "$line" =~ [[:space:]]-[fop] ]] || return 1
-  keel_systemctl is-active --quiet ssh.service || return 1
+  keel_ssh_service_active || return 1
   keel_sshd -t
 }
 keel_effective_hardened() {

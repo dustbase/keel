@@ -7,7 +7,16 @@ keel_verify() {
   keel_log 'Verified selected SSH authentication and successful sudo execution.'
   keel_ui_next 'Run keel secure from this verified connection to review the hardening plan.'
 }
+keel_check_preparation_status() {
+  local marker="$KEEL_STATE/preparation-status"
+  # Earlier installations may have a boundary without a status file.
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    [[ -f "$marker" && ! -L "$marker" && "$(cat "$marker")" == complete ]] ||
+      keel_die 'Preparation interrupted. Rerun sudo keel init before verification or hardening.'
+  fi
+}
 keel_verify_preparation() {
+  keel_check_preparation_status
   local boot ticks digest extra
   [[ -f "$KEEL_STATE/prepared" ]] || keel_die 'No completed preparation is recorded. Run sudo keel init, then open a new SSH connection.'
   # Keep the existing gate authoritative; the branches below only explain refusal.
@@ -136,9 +145,8 @@ keel_apply_security() {
   keel_ufw --force enable || return 1
   keel_ufw status | grep -q '^Status: active'
 }
-keel_secure() {
-  keel_verify_identity
-  keel_no_pending
+keel_require_verification() {
+  keel_check_preparation_status
   local boot ticks digest connection port extra now
   [[ -f "$KEEL_STATE/verified" ]] || keel_die 'Run keel verify first.'
   read -r boot ticks digest connection port extra < "$KEEL_STATE/verified"
@@ -147,16 +155,19 @@ keel_secure() {
      "$digest" == "$(keel_config_digest)" && "$connection" == "$KEEL_CONNECTION_ID" &&
      "$port" == "$KEEL_LOCAL_PORT" ]] || keel_die 'Verification is stale or belongs to another connection. Run keel verify.'
   (( now >= ticks && now - ticks <= 3600 * $(getconf CLK_TCK) )) || keel_die 'Verification expired.'
+}
+keel_secure() {
+  keel_verify_identity || return 1
+  keel_no_pending || return 1
+  keel_require_verification || return 1
+  local digest
+  digest="$(keel_config_digest)"
   if [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$digest" ]] &&
      keel_ssh_check && [[ "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]]; then
     keel_log 'Intended SSH/firewall configuration is already applied.'
     return 0
   fi
-  keel_ssh_preflight || keel_die 'Unsupported SSH Include/Match/service configuration; see docs/security.md.'
-  if [[ "$KEEL_TS_MODE" == openssh ]]; then
-    keel_listener_check || keel_die 'Verified port is not an active OpenSSH listener.'
-  fi
-  keel_firewall_preflight || keel_die 'UFW preflight failed; review existing rules and IPv6 configuration.'
+  keel_security_preflight || return 1
   keel_ui_section 'Security plan'
   keel_ui_field Server "$KEEL_HOST"
   keel_ui_field Administrator "$KEEL_ADMIN"
@@ -170,26 +181,44 @@ keel_secure() {
   keel_ui_status UNKNOWN 'Tailscale grants and Docker networking are separate controls.'
   keel_ui_status WARN 'Keep this connection and independent rescue-console access available until confirmation.'
   keel_yes 'Apply these changes?' || return 0
-  keel_backup_security || keel_die 'Backup failed; restrictive changes were not applied.'
+  keel_run_security_transaction secure
+}
+keel_run_security_transaction() {
+  local operation="$1" apply=keel_apply_security
+  case "$operation" in
+    secure|configure) ;;
+    docker-guard) apply=keel_guard_apply ;;
+    *) return 1 ;;
+  esac
+  keel_backup_security "$@" || keel_die 'Backup failed; restrictive changes were not applied.'
   if ! keel_schedule_rollback; then
     keel_abort_unarmed || keel_die 'Scheduling failed; run sudo keel rollback to clear recovery state.'
-    keel_die 'Recovery could not be armed; no restrictive changes applied. Retry secure.'
+    keel_die "Recovery could not be armed; no restrictive changes applied. Retry keel $operation."
   fi
   trap 'keel_transaction_exit $?' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
-  keel_transaction_phase applying
-  if ! keel_apply_security; then
+  keel_transaction_phase applying || keel_die 'Cannot record application phase; recovery remains armed.'
+  if [[ "$operation" == configure ]]; then
+    if ! keel_save_config || ! keel_atomic_write "$KEEL_STATE/prepared" "$(keel_record_boundary)"; then
+      keel_rollback "" || keel_die 'Configuration save and recovery failed; use rescue console.'
+      keel_die 'Configuration save failed; previous settings restored.'
+    fi
+  fi
+  if ! "$apply"; then
     keel_rollback "" || keel_die 'Apply and recovery failed; use rescue console.'
-    keel_die 'Apply failed; previous SSH/firewall settings restored.'
+    keel_die 'Apply failed; previous settings restored.'
   fi
   if (( $(keel_ticks) >= $(cat "$KEEL_TX/deadline") )); then
     keel_rollback "" || keel_die 'Apply exceeded the deadline and recovery failed; use rescue console.'
     keel_die 'Apply exceeded the recovery window; previous settings restored.'
   fi
-  keel_atomic_write "$KEEL_TX/applied-boundary" "$(keel_record_boundary)"
-  keel_atomic_write "$KEEL_TX/applied-digest" "$(keel_security_digest)"
-  keel_transaction_phase awaiting_confirmation
+  if ! keel_atomic_write "$KEEL_TX/applied-boundary" "$(keel_record_boundary)" ||
+     ! keel_atomic_write "$KEEL_TX/applied-digest" "$(keel_security_digest)" ||
+     ! keel_transaction_phase awaiting_confirmation; then
+    keel_rollback "" || keel_die 'Transaction evidence save and recovery failed; use rescue console.'
+    keel_die 'Transaction evidence save failed; previous settings restored.'
+  fi
   keel_log 'Changes applied; recovery remains armed.'
   keel_reconnect_help confirm || keel_ui_next 'Establish a NEW connection with SSH multiplexing disabled, then run keel confirm. Recovery remains armed.'
 }
@@ -205,15 +234,32 @@ keel_confirm() {
   keel_after_boundary "$KEEL_TX/applied-boundary" || keel_die 'Confirmation requires a connection authenticated after hardening completed, with unchanged intent.'
   keel_ssh_check || keel_die 'SSH policy validation failed; recovery remains armed.'
   [[ "$(cat "$KEEL_TX/applied-digest")" == "$(keel_security_digest)" ]] || keel_die 'Applied firewall/SSH configuration changed; recover and retry.'
+  if [[ "$KEEL_TX_VERSION" == 3 ]]; then
+    keel_guard_check "$(cat "$KEEL_TX/guard-policy")" "$KEEL_TX_ID" ||
+      keel_die 'Docker guard changed or is unverifiable. Recovery remains armed.'
+  fi
+  # Stage the exact baseline under the transaction lock. Recovery can finish
+  # publication after a crash without trusting possibly changed live files.
+  local name value
+  if [[ "$KEEL_TX_VERSION" != 3 ]]; then
+    for name in secured managed-rules managed-firewall; do
+      case "$name" in
+        secured) value="$(keel_config_digest)" || return 1 ;;
+        managed-rules) value="$(keel_desired_rules)" || return 1 ;;
+        managed-firewall) value="$(cat "$KEEL_TX/applied-digest")" || return 1 ;;
+      esac
+      [[ -n "$value" ]] && keel_atomic_write "$KEEL_TX/confirmed-$name" "$value" || return 1
+    done
+  fi
   # The terminal decision is durable before timer/pending cleanup. A service
   # already waiting for the lock sees committed and must not restore the backup.
   (( $(keel_ticks) < deadline )) || keel_die 'Recovery deadline expired during validation; recovery remains armed.'
-  keel_transaction_phase committed
-  keel_atomic_write "$KEEL_STATE/secured" "$(keel_config_digest)"
-  keel_atomic_write "$KEEL_STATE/managed-rules" "$(keel_desired_rules)"
-  keel_atomic_write "$KEEL_STATE/managed-firewall" "$(keel_security_digest)"
-  rm -f "$KEEL_STATE/pending"
-  keel_cancel_timer
+  keel_transaction_phase committed || return 1
+  keel_finish_commit || return 1
+  if [[ "$KEEL_TX_VERSION" == 3 ]]; then
+    keel_log 'Docker guard confirmed. Check external access and Docker egress independently.'
+    return 0
+  fi
   keel_log 'Post-change SSH access confirmed. Recovery cancelled.'
   keel_ui_next 'Run sudo keel doctor for observed state and remaining limitations.'
 }
@@ -264,4 +310,118 @@ keel_enable_tailscale_ssh() {
     return 1
   }
   echo 'Establish a new Tailscale SSH connection, then run keel verify.'
+}
+
+keel_security_preflight() {
+  keel_ssh_preflight || keel_die 'Unsupported SSH Include/Match/service configuration; see docs/security.md.'
+  if [[ "$KEEL_TS_MODE" == openssh ]]; then
+    keel_listener_check || keel_die 'Verified port is not an active OpenSSH listener.'
+  fi
+  keel_firewall_preflight || keel_die 'UFW preflight failed; review existing rules and IPv6 configuration.'
+}
+
+# Only application intent changes here. Authentication is proven against old intent.
+keel_configure() {
+  keel_verify_identity || return 1
+  keel_no_pending || return 1
+  keel_require_verification || return 1
+  local old_profile="$KEEL_PROFILE" old_custom="$KEEL_CUSTOM" choice custom
+  local old_rules desired scope rule extra
+  [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$(keel_config_digest)" &&
+     -f "$KEEL_STATE/managed-firewall" && -f "$KEEL_STATE/managed-rules" ]] ||
+    keel_die 'Configure requires a confirmed baseline. Run keel secure and confirm first.'
+  if ! keel_ssh_check || [[ "$(cat "$KEEL_STATE/managed-firewall")" != "$(keel_security_digest)" ]]; then
+    keel_die 'Confirmed SSH/firewall baseline differs. Review sudo keel doctor before changing configuration.'
+  fi
+  old_rules="$(keel_desired_rules)" || keel_die 'Cannot determine current firewall intent.'
+  [[ "$(cat "$KEEL_STATE/managed-rules")" == "$old_rules" ]] ||
+    keel_die 'Confirmed rule inventory differs from current intent; review recovery state before configuring.'
+  keel_security_preflight || return 1
+  keel_ui_section 'Configure application access'
+  keel_ui_field Server "$KEEL_HOST"
+  keel_ui_field Administrator "$KEEL_ADMIN"
+  keel_ui_field 'SSH authentication' "$(keel_access_label "$KEEL_TS" "$KEEL_TS_MODE")"
+  keel_ui_field 'Management port' "$KEEL_LOCAL_PORT"
+  keel_ui_field 'Current profile' "$old_profile"
+  keel_ui_field 'Current custom ports' "${old_custom:-none}"
+  keel_ui_status INFO 'Choose application access: 1 private, 2 web (TCP 80/443), 3 tunnel, 4 custom.'
+  if ! read -r -p '? Profile [Enter keeps current]: ' choice; then
+    keel_ui_status INFO 'Configuration cancelled; no changes applied.'
+    return 0
+  fi
+  case "$choice" in
+    '') ;;
+    1|private) KEEL_PROFILE=private ;;
+    2|web) KEEL_PROFILE=web ;;
+    3|tunnel) KEEL_PROFILE=tunnel ;;
+    4|custom) KEEL_PROFILE=custom ;;
+    *) keel_die 'Choose private, web, tunnel or custom (1–4).' ;;
+  esac
+  KEEL_CUSTOM=''
+  if [[ "$KEEL_PROFILE" == custom ]]; then
+    if ! read -r -p "? Public ports (example 25565/tcp,51820/udp) [${old_custom:-required}]: " custom; then
+      KEEL_PROFILE="$old_profile" KEEL_CUSTOM="$old_custom"
+      keel_ui_status INFO 'Configuration cancelled; no changes applied.'
+      return 0
+    fi
+    KEEL_CUSTOM="${custom:-$old_custom}"
+  fi
+  keel_validate_config || keel_die 'Invalid application profile or ports; no changes applied.'
+  desired="$(keel_desired_rules)" || keel_die 'Cannot determine proposed firewall rules.'
+  if [[ "$KEEL_TS" == yes ]] && grep -Fqx -- "public $KEEL_LOCAL_PORT/tcp" <<< "$desired"; then
+    keel_die 'This profile would expose the tailnet-only management port publicly. Choose different application ports.'
+  fi
+  if [[ "$KEEL_PROFILE" == "$old_profile" && "$KEEL_CUSTOM" == "$old_custom" ]]; then
+    keel_ui_status INFO 'Application configuration is unchanged; no changes applied.'
+    return 0
+  fi
+  if [[ -e "$KEEL_STATE/docker-guard" && "$KEEL_PROFILE" =~ ^(web|custom)$ ]]; then
+    keel_die 'Review the installed Docker guard before switching to public application ports.'
+  fi
+  keel_ui_section 'Configuration plan'
+  keel_ui_field 'Current profile' "$old_profile"
+  keel_ui_field 'Proposed profile' "$KEEL_PROFILE"
+  keel_ui_field 'Proposed custom ports' "${KEEL_CUSTOM:-none}"
+  keel_ui_field 'Recovery window' '5 minutes'
+  keel_ui_section 'Firewall rule changes (IPv4 and IPv6)'
+  while read -r scope rule extra; do
+    [[ -z "$extra" ]] || keel_die 'Invalid proposed rules.'
+    if ! grep -Fqx -- "$scope $rule" <<< "$old_rules"; then
+      keel_ui_field "Allow $scope" "$rule"
+    fi
+  done <<< "$desired"
+  while read -r scope rule extra; do
+    [[ -z "$extra" ]] || keel_die 'Invalid previous rules.'
+    if ! grep -Fqx -- "$scope $rule" <<< "$desired"; then
+      keel_ui_field "Remove $scope allow" "$rule"
+    fi
+  done <<< "$old_rules"
+  [[ "$desired" != "$old_rules" ]] || keel_ui_status INFO 'No firewall rule changes; only the application profile label changes.'
+  keel_ui_status UNKNOWN 'Tailscale grants and Docker networking are separate controls.'
+  keel_ui_status WARN 'Keep this connection and independent rescue-console access available until confirmation.'
+  if ! keel_yes 'Apply this configuration?'; then
+    KEEL_PROFILE="$old_profile" KEEL_CUSTOM="$old_custom"
+    keel_ui_status INFO 'Configuration cancelled; no changes applied.'
+    return 0
+  fi
+  keel_run_security_transaction configure
+}
+
+keel_guard_install() {
+  local ports
+  ports="$(keel_guard_ports "$1")" || keel_die 'Choose web, dashboard or both.'
+  keel_verify_identity || return 1
+  keel_no_pending || return 1
+  keel_require_verification || return 1
+  [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$(keel_config_digest)" &&
+     -f "$KEEL_STATE/managed-firewall" && "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]] || keel_die 'Confirmed firewall baseline required.'
+  keel_ssh_check || keel_die 'A confirmed, unchanged SSH/UFW baseline is required.'
+  keel_security_preflight || return 1
+  keel_guard_preflight "$1" || keel_die 'Require private/tunnel, Tailscale, non-overlapping SSH, local Docker, nft and no existing guard. See docs/security.md.'
+  keel_ui_section 'Docker host-port guard'
+  keel_ui_field 'Private ports' "$ports"
+  keel_ui_status WARN 'Restricts ALL host listeners on these ports to tailscale0 and loopback, including LAN and container-to-host traffic. Public HTTP-01 validation will fail on protected web ports.'
+  keel_ui_status INFO 'Docker will require the nft rules on each start. Keep rescue access and test private access and outbound HTTPS before confirming within five minutes.'
+  keel_yes 'Install this guard?' || return 0
+  keel_run_security_transaction docker-guard "$1"
 }

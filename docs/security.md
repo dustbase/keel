@@ -74,6 +74,28 @@ restrict them to the intended administrator and devices before verification.
 
 ## Recovery and network limits
 
+`keel configure` uses the same connection proof and verification-ticket checks as
+hardening. Run `keel verify`, then `keel configure` without sudo in that same
+administrator connection. It additionally requires a matching confirmed baseline,
+so it cannot silently adopt unrelated intent or local SSH/UFW changes. Only the
+application profile and custom application ports can change; the administrator,
+keys, hostname, SSH authentication mode and management path remain fixed. The
+shared apply path revalidates and reapplies the same OpenSSH hardening policy;
+it does not select a new SSH mode or listener port.
+
+Candidate rules are previewed before any mutation. In Tailscale modes, public TCP
+application rules matching the verified management port are refused, including
+web when management uses 80/443. Calling that an application rule must not bypass
+the boundary around management-access changes. Tailnet grants and Docker remain
+separate controls regardless of the selected profile.
+
+The transaction saves prior intent and preparation evidence before publishing
+pending recovery. Only after rollback is armed can it persist candidate intent
+and apply policy. A fresh post-change connection must confirm within the recovery
+window. Rollback restores the previous intent/preparation together with SSH/UFW;
+restoration failures retain pending state and backups. Neither cancellation nor
+an identical selection invalidates the current evidence or starts recovery.
+
 See [recovery](recovery.md) for transaction behavior. A functioning host, storage,
 systemd and SSH/firewall tools are required. Host failure, a broken recovery runtime,
 external provider rules, Tailscale control-plane/policy changes, and network failure
@@ -151,3 +173,28 @@ proven connection destination. It also prints the full DNS name and an IP fallba
 Clients without a tailnet DNS search domain may need the full name; client DNS
 resolution is not established by this server-side check. No name replaces
 authentication or connection-freshness evidence.
+
+## Private Docker host ports
+
+The optional guard needs the local rootful Docker daemon managed by
+docker.service, /usr/sbin/nft, the normal tailscale0 interface and an
+unchanged Keel SSH/UFW baseline. It supports first installation only.
+Existing custom firewall services and foreign tables stay operator-managed.
+Review any original-destination drops manually. Doctor uses heuristics and
+cannot reconstruct every chain jump, namespace, earlier exception or backend.
+
+Keel installs /etc/keel/docker-guard.nft and a Docker unit drop-in at
+/etc/systemd/system/docker.service.d/90-keel-guard.conf. The drop-in uses
+[ExecStartPre](https://man7.org/linux/man-pages/man5/systemd.service.5.html)
+so Docker startup fails if the guard cannot load. Keep this dependency in
+mind during package changes. The running daemon does not need a restart.
+
+The dedicated inet keel_docker table uses prerouting priority -150 after
+connection tracking and before destination translation. A
+[local destination lookup](https://netfilter.org/projects/nftables/manpage.html)
+covers IPv4 and IPv6 host ports without matching arbitrary forwarded web
+traffic. Containers calling the host's own ports through a bridge can be
+blocked. Tailnet grants still control which peers can connect. Direct routing
+to container addresses, other ports and alternate namespaces need separate
+controls. A ruleset flush requires investigation. There is no background
+reconciler. Use DNS-01 for private certificates when HTTP-01 cannot work.

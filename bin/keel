@@ -18,6 +18,8 @@ source "$KEEL_HOME/lib/ssh.sh"
 source "$KEEL_HOME/lib/transaction.sh"
 # shellcheck source=lib/security.sh
 source "$KEEL_HOME/lib/security.sh"
+# shellcheck source=lib/guard.sh
+source "$KEEL_HOME/lib/guard.sh"
 # shellcheck source=lib/doctor.sh
 source "$KEEL_HOME/lib/doctor.sh"
 usage() {
@@ -37,6 +39,8 @@ usage() {
   Secure access
     verify            Prove selected SSH authentication and sudo
     secure            Review/apply hardening with timed recovery
+    configure         Change application profile/ports with timed recovery
+    docker-guard      Protect private host ports (web, dashboard or both)
     confirm           Confirm a fresh post-change connection
 
   Inspect and recover
@@ -45,7 +49,7 @@ usage() {
     rollback          Restore a pending transaction (sudo)
     help              Show this help
 
-  Run verify/secure/confirm WITHOUT sudo from the administrator SSH login.
+  Run verify/secure/configure/confirm WITHOUT sudo from the administrator SSH login.
   From a reviewed checkout: sudo bash ./bin/keel init
 USAGE
 }
@@ -63,17 +67,24 @@ case "$command" in
       exec /opt/keel/bin/keel init
     fi
     keel_init ;;
-  verify|secure|confirm)
+  docker-guard)
+    (( $# == 2 && EUID != 0 )) || keel_die 'Run keel docker-guard web|dashboard|both without sudo.'
+    sudo -v
+    exec sudo -- /usr/local/bin/keel __docker-guard "$2" ;;
+  verify|secure|configure|confirm)
+    (( $# == 1 )) || keel_die "Usage: keel $command"
     (( EUID != 0 )) || keel_die "Run keel $command without sudo from the administrator SSH login."
     sudo -v
     exec sudo -- /usr/local/bin/keel "__$command" ;;
-  __verify|__secure|__confirm)
+  __verify|__secure|__configure|__docker-guard|__confirm)
     keel_require_root
     keel_require_ubuntu
     keel_lock
     case "$command" in
       __verify) keel_verify ;;
       __secure) keel_secure ;;
+      __configure) keel_configure ;;
+      __docker-guard) keel_guard_install "${2:-}" ;;
       __confirm) keel_confirm ;;
     esac ;;
   tailscale-ssh)

@@ -161,6 +161,8 @@ keel_valid_rules() {
   done
 }
 keel_validate_config() {
+  # KEEL_HOST is set by keel_parse_config via printf -v or by interactive init.
+  # shellcheck disable=SC2153
   [[ "$KEEL_CONFIG_VERSION" == 1 ]] && keel_valid_hostname "$KEEL_HOST" && keel_valid_user "$KEEL_ADMIN" &&
     [[ "$KEEL_TS" =~ ^(yes|no)$ && "$KEEL_TS_MODE" =~ ^(openssh|tailscale-ssh)$ &&
        "$KEEL_PROFILE" =~ ^(private|web|tunnel|custom)$ ]] &&
@@ -217,19 +219,8 @@ keel_is_tailscale_ip() {
 keel_install_self() {
   local from="$1"
   keel_no_pending
-  [[ -f "$from/bin/keel" && -d "$from/lib" ]] || keel_die 'Incomplete checkout.'
-  local file
-  for file in /opt/keel /opt/keel/bin /opt/keel/lib; do
-    if [[ -e "$file" || -L "$file" ]]; then
-      keel_trusted_path "$file" || keel_die "Untrusted install path: $file"
-    fi
-  done
-  install -d -m 755 -o root -g root /opt/keel /opt/keel/bin /opt/keel/lib
-  keel_trusted_path /opt/keel/lib || keel_die 'Untrusted installation path.'
-  for file in "$from/bin/keel" "$from/lib/"*.sh; do
-    [[ -f "$file" && ! -L "$file" ]] || keel_die 'Symlink in installation source.'
-  done
-  install -m 755 "$from/bin/keel" /opt/keel/bin/keel
-  install -m 644 "$from/lib/"*.sh /opt/keel/lib/
-  ln -sfn /opt/keel/bin/keel /usr/local/bin/keel
+  [[ -f "$from/install.sh" && ! -L "$from/install.sh" ]] || keel_die 'Incomplete checkout.'
+  # shellcheck disable=SC1091
+  source "$from/install.sh" || return 1
+  ki_publish_runtime "$from" || keel_die 'Checkout installation failed. Inspect the runtime before retrying.'
 }

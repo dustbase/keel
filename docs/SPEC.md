@@ -77,6 +77,33 @@ Workflow: Prepare -> Verify -> Secure -> Confirm -> Doctor.
   so web-to-private and management-path changes remove obsolete grants only
   after replacement access rules have been added.
 
+## Guided application-profile changes
+
+- `configure` changes only the application profile and custom application ports.
+  Run it without sudo from the same administrator SSH connection as a successful
+  `verify`. Retain the existing administrator, keys, hostname, Tailscale selection,
+  SSH authentication mode, management scope and verified port.
+- Require the existing verification ticket to match the old intent, boot,
+  connection and port and remain within its validity window. Require a matching
+  confirmed SSH/UFW baseline; refuse pending recovery, unconfirmed intent and
+  local policy drift rather than adopting them.
+- Show current settings, collect private/web/tunnel/custom intent, and preview
+  rule additions/removals before the apply prompt. Cancellation and identical
+  settings must not change files, verification evidence or recovery timers.
+- In Tailscale modes, reject a candidate public TCP application rule matching the
+  verified management port, including a web profile with management on 80/443.
+  Such a rule would change management exposure outside this command's scope.
+- Before pending publication, snapshot the previous configuration and preparation
+  evidence alongside SSH/UFW state. Arm and inspect rollback before persisting
+  new intent or changing policy. Apply replacement rules before removing obsolete
+  owned rules; record the new intent and completed-change boundary for fresh
+  confirmation. Do not rerun additive preparation.
+- Confirmation requires a newly authenticated post-change connection and the
+  unchanged candidate intent. Rollback restores the prior intent and preparation
+  evidence as well as SSH/UFW state. Failed restoration retains pending state and
+  backups. Older security transactions remain recoverable with their recorded
+  format; missing required new-format snapshots fail closed.
+
 ## Transactions and recovery
 
 - One mutator/recovery/confirmation at a time. Use root-private, validated state,
@@ -164,3 +191,23 @@ Installation does not apply SSH/firewall/account policy. An explicit --init opti
 may start additive preparation on a real terminal after installation and lock
 release. Verify, secure, and confirm remain explicit fresh-login operations. The
 installer is experimental until supported-release acceptance passes.
+
+## Experimental private Docker host ports
+
+Doctor reads local iptables and nftables evidence, flags potentially overbroad
+original-port drops, and distinguishes an observed separate filter from a
+verified match to Keel's recorded rule set and Docker startup hook. Missing
+information cannot establish isolation or prove a broken outbound path.
+
+The explicit docker-guard command accepts web (TCP 80/443 and UDP 443),
+dashboard (TCP 3000), or both. Require a verified Tailscale administrator
+session, a confirmed private/tunnel baseline and no SSH port overlap. Refuse
+existing Keel state or recognized custom guards. Never automatically convert
+existing policy or infer permission to close a port from a publication.
+
+Use a single inet prerouting batch before DNAT. Exempt loopback, Tailscale
+and reply direction. Only drop selected traffic whose destination resolves
+locally. Keep forwarded exit traffic and Docker egress outside that match.
+Persist through a required Docker pre-start command. Use the existing lock,
+pinned recovery, deadline, boot recovery and fresh confirmation procedure.
+Rollback affects only guard resources and preserves confirmed SSH/UFW state.

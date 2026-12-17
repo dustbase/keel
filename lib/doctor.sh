@@ -132,10 +132,12 @@ keel_docker_doctor() {
   keel_ui_section Docker
   if ! command -v docker >/dev/null 2>&1; then
     keel_ui_status INFO 'Docker CLI unavailable; Docker inspection skipped.'
+    if [[ -e "$KEEL_STATE/docker-guard" ]]; then keel_docker_firewall; fi
     return 0
   fi
   keel_ui_field Endpoint /var/run/docker.sock
   keel_docker_inspect "${1:-}" "${2:-}"
+  keel_docker_firewall
   keel_ui_section 'Docker limits'
   keel_ui_status UNKNOWN 'External IPv4/IPv6 reachability, effective Docker/UFW filtering and other/rootless engines are not verified.'
   keel_ui_status UNKNOWN 'Network drivers, direct routing and host-network listeners require separate review; publication metadata is not a complete exposure inventory.'
@@ -236,4 +238,47 @@ keel_doctor() {
   keel_ui_status UNKNOWN 'External IPv4/IPv6 reachability and provider firewall policy require external testing.'
   keel_ui_summary
   keel_ui_next 'Review warnings and unknowns above. Keep independent recovery access available.'
+}
+
+# Read-only local evidence. Never print raw rules (comments can contain secrets).
+keel_docker_firewall() {
+  local binary rules family native
+  for binary in iptables-save ip6tables-save; do
+    family=IPv4
+    [[ "$binary" != ip6tables-save ]] || family=IPv6
+    if ! rules="$(keel_docker_filter_rules "$binary" 2>/dev/null)" ||
+       ! grep -q '^:DOCKER-USER ' <<< "$rules"; then
+      keel_ui_status UNKNOWN "$family DOCKER-USER chain unavailable. Check the Docker firewall backend."
+      continue
+    fi
+    if ! grep -Eq '^-A FORWARD( .*)? -j DOCKER-USER$' <<< "$rules"; then
+      keel_ui_status WARN "$family DOCKER-USER has no observed FORWARD jump."
+    elif ! awk '/^-A DOCKER-USER / && $0 != "-A DOCKER-USER -j RETURN" {found=1} END {exit !found}' <<< "$rules"; then
+      keel_ui_status INFO "$family DOCKER-USER has no filtering rules. Check for separate ingress protection."
+    fi
+    if keel_broad_docker_drop <<< "$rules"; then
+      keel_ui_status WARN "$family original destination port drop may block Docker outbound traffic. Review DNAT scope and bridge HTTPS before deploying."
+    fi
+  done
+  if native="$(keel_nft -s list ruleset 2>/dev/null)" && [[ -n "$native" ]]; then
+    if grep -Eq 'fib daddr type local .*drop' <<< "$native"; then
+      keel_ui_status INFO 'Observed nftables local-destination drops. Check interfaces, ports and startup ordering independently.'
+    fi
+    if grep -Eq 'ct original proto-dst .*drop' <<< "$native"; then
+      keel_ui_status WARN 'Review nftables original-port drops for unintended container egress filtering.'
+    fi
+  else
+    keel_ui_status UNKNOWN 'Cannot inspect local nftables rules.'
+  fi
+  if [[ -e "$KEEL_STATE/docker-guard" ]]; then
+    if keel_guard_check; then
+      keel_ui_status INFO "Keel Docker guard matches recorded rules and startup hook ($(cut -d' ' -f1 "$KEEL_STATE/docker-guard"))."
+    else
+      keel_ui_status WARN 'Keel Docker guard drift or unreadable state. Check live rules and Docker startup hook.'
+    fi
+  elif [[ "$native" == *'table inet keel_docker '* || -e "$KEEL_GUARD_HOOK" || -e "$KEEL_GUARD_FILE" ]]; then
+    keel_ui_status WARN 'Untracked Keel Docker resources. Check recovery state.'
+  else
+    keel_ui_status INFO 'No Keel Docker guard recorded. Review private publications before using keel docker-guard.'
+  fi
 }

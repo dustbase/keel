@@ -87,3 +87,15 @@ printf '{"BackendState":"Running","Health":"unsupported"}\n' > "$scratch/tailsca
 keel_doctor_tailscale > "$scratch/unknown"
 grep -q 'Unsupported Tailscale status' "$scratch/unknown"
 printf 'PASS: CLI color/NO_COLOR/redirection, error streams, control sanitization and structured doctor health/unknown reporting\n'
+(
+  umask 077
+  mkdir "$scratch/apt"
+  keel_write_update_policy "$scratch/apt"
+  for file in 20auto-upgrades 99-keel-no-reboot; do
+    [[ "$(stat -c %a "$scratch/apt/$file")" == 644 ]]
+  done
+  grep -Fxq 'Unattended-Upgrade::Automatic-Reboot "false";' "$scratch/apt/99-keel-no-reboot"
+  ln -sf "$scratch/plain" "$scratch/apt/99-keel-no-reboot"
+  if keel_write_update_policy "$scratch/apt"; then fail 'Accepted symlinked APT policy.'; fi
+)
+printf 'PASS: public APT policy readability under private umask and symlink refusal\n'
