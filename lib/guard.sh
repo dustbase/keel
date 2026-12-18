@@ -79,8 +79,24 @@ keel_guard_preflight() {
   keel_guard_render "$policy" 1-1-1 install | keel_nft -c -f - || return 1
   keel_guard_render "$policy" 1-1-1 | keel_nft -c -f -
 }
+keel_guard_live_matches() {
+  local policy="$1" id="$2" live="$3" expected actual
+  # Compare every expression, including order, priority and port set.
+  expected="$(keel_guard_render "$policy" "$id" live | tr -d '[:space:]')" || return 1
+  actual="$(tr -d '[:space:]' <<< "$live")" || return 1
+  [[ -n "$expected" && "$actual" == "$expected" ]]
+}
+keel_guard_table_safe() {
+  local tables live
+  tables="$(keel_guard_tables)" || return 1
+  if grep -Fxq 'table inet keel_docker' <<< "$tables"; then
+    live="$(keel_guard_live)" || return 1
+    keel_guard_live_matches "$1" "$KEEL_TX_ID" "$live" || return 1
+    if [[ "$2" == delete ]]; then keel_nft delete table inet keel_docker || return 1; fi
+  fi
+}
 keel_guard_fingerprint() {
-  local policy="$1" id="$2" live hooks rendered expected actual
+  local policy="$1" id="$2" live hooks rendered
   rendered="$(keel_guard_render "$policy" "$id")" || return 1
   keel_trusted_path "$KEEL_GUARD_FILE" && keel_trusted_path "$KEEL_GUARD_HOOK" || return 1
   cmp -s "$KEEL_GUARD_FILE" <(printf '%s\n' "$rendered") &&
@@ -88,10 +104,7 @@ keel_guard_fingerprint() {
   hooks="$(keel_systemctl show docker.service -p ExecStartPre --value)" || return 1
   [[ "$hooks" == *"argv[]=/usr/sbin/nft -f $KEEL_GUARD_FILE ; ignore_errors=no"* ]] || return 1
   live="$(keel_guard_live)" || return 1
-  # Compare every expression, including order, priority and port set.
-  expected="$(keel_guard_render "$policy" "$id" live | tr -d '[:space:]')" || return 1
-  actual="$(tr -d '[:space:]' <<< "$live")" || return 1
-  [[ "$actual" == "$expected" ]] || return 1
+  keel_guard_live_matches "$policy" "$id" "$live" || return 1
   printf '%s\n' "$live" | sha256sum | cut -d' ' -f1
 }
 keel_guard_check() {
@@ -126,9 +139,11 @@ keel_guard_apply() {
 # Guard transactions start from verified absence. Never restore a global
 # ruleset or restart Docker, SSH or UFW during rollback.
 keel_guard_restore() {
-  local policy tables rendered live hook_dir="${KEEL_GUARD_HOOK%/*}"
+  local policy rendered hook_dir="${KEEL_GUARD_HOOK%/*}"
   policy="$(cat "$KEEL_TX/guard-policy")" || return 1
   rendered="$(keel_guard_render "$policy" "$KEEL_TX_ID")" || return 1
+  # Preserve persistence on preexisting drift. Check again before deletion.
+  keel_guard_table_safe "$policy" inspect || return 1
   if [[ -e "$KEEL_GUARD_HOOK" || -L "$KEEL_GUARD_HOOK" ]]; then
     keel_trusted_path "$KEEL_GUARD_HOOK" && cmp -s "$KEEL_GUARD_HOOK" <(keel_guard_hook) || return 1
     rm -f "$KEEL_GUARD_HOOK" || return 1
@@ -138,12 +153,7 @@ keel_guard_restore() {
     keel_trusted_path "$KEEL_GUARD_FILE" && cmp -s "$KEEL_GUARD_FILE" <(printf '%s\n' "$rendered") || return 1
     rm -f "$KEEL_GUARD_FILE" || return 1
   fi
-  tables="$(keel_guard_tables)" || return 1
-  if grep -Fxq 'table inet keel_docker' <<< "$tables"; then
-    live="$(keel_guard_live)" || return 1
-    [[ "$live" == *"chain ingress_${KEEL_TX_ID//-/_} {"* ]] || return 1
-    keel_nft delete table inet keel_docker || return 1
-  fi
+  keel_guard_table_safe "$policy" delete || return 1
   if [[ -e "$KEEL_STATE/docker-guard" || -L "$KEEL_STATE/docker-guard" ]]; then
     keel_trusted_path "$KEEL_STATE/docker-guard" || return 1
     [[ "$(cat "$KEEL_STATE/docker-guard")" == "$policy $KEEL_TX_ID "* ]] || return 1

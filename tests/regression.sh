@@ -446,6 +446,17 @@ test_backup_restore() {
   cmp "$KEEL_TX/ufw-default" "$scratch/etc/default/ufw"
   [[ -f "$KEEL_TX/runtime/bin/keel" ]] || fail 'Missing pinned recovery.'
   keel_transaction_phase applying
+  local marker
+  for marker in ssh-presence ufw-status; do
+    mv "$KEEL_TX/$marker" "$scratch/held"
+    expect_fail keel_rollback
+    echo unknown > "$KEEL_TX/$marker"
+    expect_fail keel_rollback
+    [[ -f "$KEEL_STATE/pending" ]] || fail 'Lost recovery after incomplete metadata.'
+    assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+    assert_eq "$(cat "$scratch/ufw-state")" active
+    mv "$scratch/held" "$KEEL_TX/$marker"
+  done
   mv "$KEEL_TX/ufw" "$KEEL_TX/held"
   echo live > "$scratch/etc/ufw/live"
   expect_fail keel_rollback
@@ -680,7 +691,7 @@ test_configure_recovery_metadata() {
   cp "$KEEL_CONFIG" "$scratch/config-before"
   cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
   keel_backup_security configure
-  assert_eq "$(cat "$KEEL_TX/version")" 2
+  assert_eq "$(cat "$KEEL_TX/version")" 5
   keel_transaction_phase applying
   KEEL_PROFILE=web
   keel_save_config

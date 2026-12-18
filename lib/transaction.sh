@@ -11,8 +11,8 @@ keel_transaction_load() {
   local version
   version="$(cat "$KEEL_TX/version")"
   case "$version" in
-    1) ;;
-    2) [[ -f "$KEEL_TX/operation" && "$(cat "$KEEL_TX/operation")" == configure ]] ||
+    1|4) ;;
+    2|5) [[ -f "$KEEL_TX/operation" && "$(cat "$KEEL_TX/operation")" == configure ]] ||
          keel_die 'Incomplete configuration recovery metadata; backups retained.' ;;
     3) [[ "$(cat "$KEEL_TX/operation")" == docker-guard ]] || keel_die 'Invalid guard operation.'
        keel_guard_ports "$(cat "$KEEL_TX/guard-policy")" >/dev/null ||
@@ -49,8 +49,8 @@ keel_backup_security() {
   KEEL_TX_ID="$(date +%s)-$$-$RANDOM"
   KEEL_TX="$KEEL_BACKUP/$KEEL_TX_ID"
   install -d -m 700 "$KEEL_TX" || return 1
-  local version=1
-  [[ "$operation" != configure ]] || version=2
+  local version=4
+  [[ "$operation" != configure ]] || version=5
   if [[ "$operation" == docker-guard ]]; then
     version=3
     keel_guard_absent || return 1
@@ -90,15 +90,17 @@ keel_backup_security() {
 keel_snapshot_ssh_ufw() {
   if [[ -e "$KEEL_SSH_DROPIN" ]]; then
     cp -p "$KEEL_SSH_DROPIN" "$KEEL_TX/ssh-dropin" || return 1
-    touch "$KEEL_TX/had-ssh" || return 1
+    keel_atomic_write "$KEEL_TX/ssh-presence" present || return 1
+  else
+    keel_atomic_write "$KEEL_TX/ssh-presence" absent || return 1
   fi
   cp -a /etc/ufw "$KEEL_TX/ufw" || return 1
   cp -p /etc/default/ufw "$KEEL_TX/ufw-default" || return 1
   local firewall_status
   firewall_status="$(keel_ufw status)" || return 1
-  case "$firewall_status" in
-    'Status: active'*) touch "$KEEL_TX/ufw-was-active" || return 1 ;;
-    'Status: inactive'*) ;;
+  case "${firewall_status%%$'\n'*}" in
+    'Status: active') keel_atomic_write "$KEEL_TX/ufw-status" active ;;
+    'Status: inactive') keel_atomic_write "$KEEL_TX/ufw-status" inactive ;;
     *) return 1 ;;
   esac
 }
@@ -136,10 +138,33 @@ keel_restore_preflight() {
   local file
   [[ -d "$KEEL_TX/ufw" ]] && keel_trusted_path "$KEEL_TX/ufw" || return 1
   local -a files=(ufw-default ufw/user.rules ufw/user6.rules)
-  if [[ -f "$KEEL_TX/had-ssh" ]]; then files+=(ssh-dropin); fi
-  case "$(cat "$KEEL_TX/version")" in
-    1) ;;
-    2)
+  local version
+  version="$(cat "$KEEL_TX/version")" || return 1
+  # Formats 1/2 used presence-only markers. New snapshots require both
+  # decisions even for an absent drop-in and an inactive firewall.
+  case "$version" in
+    1|2)
+      KEEL_RESTORE_SSH=absent KEEL_RESTORE_UFW=inactive
+      if [[ -f "$KEEL_TX/had-ssh" ]]; then KEEL_RESTORE_SSH=present; fi
+      if [[ -f "$KEEL_TX/ufw-was-active" ]]; then KEEL_RESTORE_UFW=active; fi ;;
+    4|5)
+      for file in ssh-presence ufw-status; do
+        [[ -f "$KEEL_TX/$file" ]] && keel_trusted_path "$KEEL_TX/$file" || return 1
+      done
+      KEEL_RESTORE_SSH="$(cat "$KEEL_TX/ssh-presence")" || return 1
+      KEEL_RESTORE_UFW="$(cat "$KEEL_TX/ufw-status")" || return 1
+      [[ "$KEEL_RESTORE_SSH" =~ ^(present|absent)$ &&
+         "$KEEL_RESTORE_UFW" =~ ^(active|inactive)$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  if [[ "$KEEL_RESTORE_SSH" == present ]]; then
+    files+=(ssh-dropin)
+  elif [[ -e "$KEEL_TX/ssh-dropin" || -L "$KEEL_TX/ssh-dropin" ]]; then
+    return 1
+  fi
+  case "$version" in
+    1|4) ;;
+    2|5)
       files+=(config-before)
       case "$(cat "$KEEL_TX/prepared-presence")" in
         present) files+=(prepared-before) ;;
@@ -169,7 +194,7 @@ keel_restore_security() {
   local failed=0
   keel_restore_preflight || return 1
   # Restore before clearing evidence; any failure leaves an explicit recovery state.
-  if [[ -f "$KEEL_TX/had-ssh" ]]; then
+  if [[ "$KEEL_RESTORE_SSH" == present ]]; then
     cp -p "$KEEL_TX/ssh-dropin" "$KEEL_SSH_DROPIN" || failed=1
   else
     rm -f "$KEEL_SSH_DROPIN" || failed=1
@@ -186,7 +211,7 @@ keel_restore_security() {
   rm -rf /etc/ufw || failed=1
   cp -a "$KEEL_TX/ufw" /etc/ufw || failed=1
   cp -p "$KEEL_TX/ufw-default" /etc/default/ufw || failed=1
-  if [[ -f "$KEEL_TX/ufw-was-active" ]]; then
+  if [[ "$KEEL_RESTORE_UFW" == active ]]; then
     keel_ufw --force enable || failed=1
     keel_ufw status | grep -q '^Status: active' || failed=1
   else
@@ -198,7 +223,7 @@ keel_restore_security() {
 keel_restore_intent() {
   # Older security-only transactions have no operation marker or intent backup.
   if [[ ! -f "$KEEL_TX/operation" ]]; then
-    [[ "$(cat "$KEEL_TX/version")" == 1 ]] || return 1
+    [[ "$(cat "$KEEL_TX/version")" == [14] ]] || return 1
     return 0
   fi
   [[ "$(cat "$KEEL_TX/operation")" == configure ]] || return 1

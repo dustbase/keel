@@ -79,6 +79,13 @@ reject keel_guard_check dashboard "$KEEL_TX_ID"
 reject keel_guard_preflight dashboard
 sed -i '/udp dport/d' "$scratch/live"
 reject keel_guard_check
+reject keel_rollback ""
+[[ -f "$scratch/live" && -f "$KEEL_STATE/pending" ]]
+tail -n +2 "$scratch/batch" > "$scratch/live"
+echo 'chain foreign {}' >> "$scratch/live"
+reject keel_rollback ""
+grep -q foreign "$scratch/live"
+tail -n +2 "$scratch/batch" > "$scratch/live"
 touch "$scratch/fail-delete"
 reject keel_rollback ""
 [[ "$(cat "$KEEL_TX/phase")" == recovery_failed && -f "$KEEL_STATE/pending" ]]
