@@ -7,9 +7,29 @@ KEEL_BACKUP=/var/backups/keel
 KEEL_SSH_DROPIN=/etc/ssh/sshd_config.d/05-keel.conf
 KEEL_CONFIG_VERSION=1
 KEEL_FIELDS=(KEEL_CONFIG_VERSION KEEL_HOST KEEL_ADMIN KEEL_TS KEEL_TS_MODE KEEL_PROFILE KEEL_CUSTOM)
+# Only the coordinating shell should own the lock. A killed coordinator
+# must not leave a stalled evidence probe holding recovery hostage.
+unset KEEL_LOCK_FD KEEL_LOCK_OWNER
+keel_bounded() {
+  # A pipeline or command substitution has its own waiting shell. Drop its
+  # copy too. In the owner, redirect only for the duration of the child.
+  if [[ -n "${KEEL_LOCK_FD:-}" ]]; then
+    if [[ "$BASHPID" == "$KEEL_LOCK_OWNER" ]]; then
+      timeout --kill-after=2s "$@" {KEEL_LOCK_FD}>&-
+      return
+    fi
+    exec {KEEL_LOCK_FD}>&- || return 1
+    unset KEEL_LOCK_FD
+  fi
+  timeout --kill-after=2s "$@"
+}
+keel_ss() { keel_bounded 5s ss "$@"; }
+keel_journal() { keel_bounded 12s journalctl "$@"; }
+keel_ts() { keel_bounded 8s tailscale --socket=/var/run/tailscale/tailscaled.sock "$@"; }
+keel_json() { keel_bounded 8s jq "$@"; }
 # Bound calls inside the recovery window; the independent timer shares our lock.
-keel_systemctl() { timeout --kill-after=5s 30s /usr/bin/systemctl "$@"; }
-keel_ufw() { timeout --kill-after=5s 30s /usr/sbin/ufw "$@"; }
+keel_systemctl() { keel_bounded 30s /usr/bin/systemctl "$@"; }
+keel_ufw() { keel_bounded 30s /usr/sbin/ufw "$@"; }
 keel_ui_color() { [[ -t 1 && "${TERM:-dumb}" != dumb && "${NO_COLOR+x}" != x ]]; }
 # Human presentation only. Never use these helpers in evidence/state/digest data.
 keel_ui_emit() {
@@ -121,7 +141,8 @@ keel_lock() {
   keel_setup_dirs
   keel_trusted_path "$KEEL_STATE" || keel_die 'Untrusted state directory.'
   [[ ! -L "$KEEL_STATE/lock" ]] || keel_die 'Unsafe lock file.'
-  exec {KEEL_LOCK_FD}>"$KEEL_STATE/lock"
+  KEEL_LOCK_OWNER="$BASHPID"
+  exec {KEEL_LOCK_FD}>"$KEEL_STATE/lock" || return 1
   flock -w 15 "$KEEL_LOCK_FD" || keel_die 'Another Keel operation is running; retry shortly.'
 }
 keel_atomic_write() {
@@ -161,6 +182,8 @@ keel_valid_rules() {
   done
 }
 keel_validate_config() {
+  # KEEL_HOST is set by keel_parse_config via printf -v or by interactive init.
+  # shellcheck disable=SC2153
   [[ "$KEEL_CONFIG_VERSION" == 1 ]] && keel_valid_hostname "$KEEL_HOST" && keel_valid_user "$KEEL_ADMIN" &&
     [[ "$KEEL_TS" =~ ^(yes|no)$ && "$KEEL_TS_MODE" =~ ^(openssh|tailscale-ssh)$ &&
        "$KEEL_PROFILE" =~ ^(private|web|tunnel|custom)$ ]] &&
@@ -200,6 +223,13 @@ keel_save_config() {
   for key in "${KEEL_FIELDS[@]}"; do content+="$key=${!key}"$'\n'; done
   keel_atomic_write "$KEEL_CONFIG" "${content%$'\n'}"
 }
+keel_security_matches() {
+  local expected observed
+  [[ -f "$1" ]] || return 1
+  expected="$(cat "$1")" || return 1
+  observed="$(keel_security_digest)" || return 1
+  [[ -n "$observed" && "$observed" == "$expected" ]]
+}
 keel_config_digest() { sha256sum "$KEEL_CONFIG" | cut -d' ' -f1; }
 keel_boot_id() { cat /proc/sys/kernel/random/boot_id; }
 keel_ticks() {
@@ -209,27 +239,17 @@ keel_ticks() {
   awk -v u="$uptime" -v h="$hz" 'BEGIN {printf "%.0f\n", u*h}'
 }
 keel_is_tailscale_ip() {
-  local ip
+  local ip addresses
   command -v tailscale >/dev/null || return 1
-  while IFS= read -r ip; do [[ "$1" == "$ip" ]] && return 0; done < <(tailscale ip 2>/dev/null)
+  addresses="$(keel_ts ip 2>/dev/null)" || return 2
+  while IFS= read -r ip; do [[ "$1" == "$ip" ]] && return 0; done <<< "$addresses"
   return 1
 }
 keel_install_self() {
   local from="$1"
   keel_no_pending
-  [[ -f "$from/bin/keel" && -d "$from/lib" ]] || keel_die 'Incomplete checkout.'
-  local file
-  for file in /opt/keel /opt/keel/bin /opt/keel/lib; do
-    if [[ -e "$file" || -L "$file" ]]; then
-      keel_trusted_path "$file" || keel_die "Untrusted install path: $file"
-    fi
-  done
-  install -d -m 755 -o root -g root /opt/keel /opt/keel/bin /opt/keel/lib
-  keel_trusted_path /opt/keel/lib || keel_die 'Untrusted installation path.'
-  for file in "$from/bin/keel" "$from/lib/"*.sh; do
-    [[ -f "$file" && ! -L "$file" ]] || keel_die 'Symlink in installation source.'
-  done
-  install -m 755 "$from/bin/keel" /opt/keel/bin/keel
-  install -m 644 "$from/lib/"*.sh /opt/keel/lib/
-  ln -sfn /opt/keel/bin/keel /usr/local/bin/keel
+  [[ -f "$from/install.sh" && ! -L "$from/install.sh" ]] || keel_die 'Incomplete checkout.'
+  # shellcheck disable=SC1091
+  source "$from/install.sh" || return 1
+  ki_publish_runtime "$from" || keel_die 'Checkout installation failed. Inspect the runtime before retrying.'
 }

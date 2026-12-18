@@ -15,8 +15,10 @@ source lib/ssh.sh
 source lib/transaction.sh
 # shellcheck source=lib/security.sh
 source lib/security.sh
-cases=(entrypoint config keys key_staging boundary verify_boundary openssh_evidence tailscale_evidence tailscale_pty digest_locale ssh_checks listener firewall_preflight \
-  backup_restore scheduling partial_apply confirmation rollback_failure rollback_race interruption stale_verification public_port concurrency)
+cases=(entrypoint config keys key_staging boundary verify_boundary openssh_evidence tailscale_evidence tailscale_pty digest_locale digest_failure ssh_checks listener firewall_preflight \
+  backup_restore scheduling partial_apply confirmation rollback_failure rollback_race interruption stale_verification secure_scope public_port concurrency \
+  configure_input configure_gates configure_rollback configure_confirmation \
+  configure_recovery_metadata configure_tailnet_ports configure_write_failure configure_interruption configure_transitions)
 if [[ "${1:-}" == --list ]]; then printf '%s\n' "${cases[@]}"; exit 0; fi
 scratch="$(mktemp -d)"
 trap 'command rm -rf "$scratch"' EXIT
@@ -38,10 +40,12 @@ mock_trust() { keel_trusted_path() { [[ -e "$1" && ! -L "$1" ]]; }; }
 # These test-only shims map every hardcoded UFW path into the private fixture.
 # No root command is executed, even if the suite is accidentally invoked as root.
 mock_host() {
+  keel_recovery_runtime_dir() { return 0; }
   mock_trust
   mkdir -p "$scratch/etc/ufw" "$scratch/etc/default"
   printf 'DEFAULT_INPUT_POLICY="ACCEPT"\nDEFAULT_OUTPUT_POLICY="DROP"\nIPV6=yes\n' > "$scratch/etc/default/ufw"
   printf 'original rule\n' > "$scratch/etc/ufw/user.rules"
+  touch "$scratch/etc/ufw/user6.rules"
   printf 'original ssh\n' > "$KEEL_SSH_DROPIN"
   printf 'active\n' > "$scratch/ufw-state"
   cp() {
@@ -159,6 +163,10 @@ test_key_staging() {
     if [[ -f "$scratch/fail-second" && "$count" == 2 ]]; then return 1; fi
     command mktemp "$scratch/key-tmp/entry.XXXXXX"
   }
+  mkfifo "$scratch/fifo"
+  ln -s "$scratch/one.pub" "$scratch/alias"
+  expect_fail keel_account_keys admin "$scratch/fifo" copy
+  expect_fail keel_account_keys admin "$scratch/alias" copy
   # Empty input refuses preparation without leaving either staging file behind.
   expect_fail keel_keys_setup original admin < /dev/null
   [[ -z "$(find "$scratch/key-tmp" -mindepth 1 -print -quit)" ]] || fail 'Aborted key entry leaked staging files.'
@@ -204,7 +212,14 @@ test_verify_boundary() {
   connection=99
   expect_fail keel_verify
   connection=101
+  echo applying > "$KEEL_STATE/preparation-status"
+  expect_fail keel_verify
+  echo complete > "$KEEL_STATE/preparation-status"
   keel_verify
+  echo applying > "$KEEL_STATE/preparation-status"
+  KEEL_CONNECTION_ID=conn
+  expect_fail keel_require_verification
+  rm "$KEEL_STATE/preparation-status"
   [[ -s "$KEEL_STATE/verified" ]] || fail 'Fresh connection did not verify.'
   rm "$KEEL_STATE/verified"
   printf 'boot-A 100 changed-intent\n' > "$KEEL_STATE/prepared"
@@ -230,8 +245,8 @@ test_verify_boundary() {
 }
 test_openssh_evidence() {
   KEEL_ADMIN="admin"
-  ss() { echo '0 0 203.0.113.2:2222 198.51.100.1:43210 users:(("sshd",pid=80,fd=4))'; }
-  journalctl() {
+  keel_ss() { echo '0 0 203.0.113.2:2222 198.51.100.1:43210 users:(("sshd",pid=80,fd=4))'; }
+  keel_journal() {
     printf '%s\n' "$*" > "$scratch/journal-query"
     cat "$scratch/journal"
   }
@@ -256,13 +271,13 @@ test_tailscale_evidence() {
   # Exercise the actual journal parser separately from privileged /proc ancestry.
   local result
   result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"1000000"}' \
-    '{"MESSAGE":"ssh-conn-20261114T120100-aacc: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"3000000"}' |
+    '{"MESSAGE":"ssh-conn-20261114T120100-aacc: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"3000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: 100.64.0.1:43210->admin@100.64.0.2:22' 100)"
   assert_eq "$result" 'ssh-conn-20261114T120000-aabb 100'
-  result="$(printf '%s\n' '{"MESSAGE":"access granted","__MONOTONIC_TIMESTAMP":"1000000"}' |
+  result="$(printf '%s\n' '{"MESSAGE":"access granted","__MONOTONIC_TIMESTAMP":"1000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: 100.64.0.1:43210->admin@100.64.0.2:22' 100)"
   assert_eq "$result" ''
-  result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22","__MONOTONIC_TIMESTAMP":"2000000"}' |
+  result="$(printf '%s\n' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22","__MONOTONIC_TIMESTAMP":"2000000"}' '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}' |
     keel_tailscale_journal ': handling conn: [fd7a:115c:a1e0::1]:43210->admin@[fd7a:115c:a1e0::2]:22' 100)"
   assert_eq "$result" 'ssh-conn-20261114T120000-aabb 200'
   expect_fail keel_tailscale_evidence "$BASHPID"
@@ -289,8 +304,8 @@ test_tailscale_evidence() {
   keel_proc_start() { if [[ "$1" == 200 ]]; then echo 100; else echo 1100; fi; }
   keel_systemctl() { echo 200; }
   keel_is_tailscale_ip() { [[ "$1" == 100.64.0.2 ]]; }
-  tailscale() { if [[ "$ssh_enabled" == yes ]]; then echo '{"RunSSH":true}'; else echo '{"RunSSH":false}'; fi; }
-  journalctl() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; }
+  keel_ts() { if [[ "$ssh_enabled" == yes ]]; then echo '{"RunSSH":true}'; else echo '{"RunSSH":false}'; fi; }
+  keel_journal() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: starting session: sess-20261114T120001-aa","__MONOTONIC_TIMESTAMP":"10000001"}'; }
   keel_tailscale_evidence 100
   assert_eq "$KEEL_CONNECTION_START" 1000
   assert_eq "$KEEL_LOCAL_PORT" 22
@@ -298,6 +313,14 @@ test_tailscale_evidence() {
   keel_tailscale_evidence 100
   helper_kind=ssh
   keel_tailscale_evidence 100
+  (
+    keel_proc_environment() { printf '%s\0' 'SSH_CONNECTION=other' 'SSH_CONNECTION=100.64.0.1 43210 100.64.0.2 22'; }
+    expect_fail keel_tailscale_evidence 100
+  )
+  (
+    keel_journal() { echo '{"MESSAGE":"ssh-conn-20261114T120000-aabb: handling conn: 100.64.0.1:43210->admin@100.64.0.2:22","__MONOTONIC_TIMESTAMP":"10000000"}'; }
+    expect_fail keel_tailscale_evidence 100
+  )
   # Observed Tailscale 1.104.7 layout: the ssh helper has dropped to the
   # administrator UID, beneath a root ssh-monitor. Its environment is not proof.
   keel_proc_root() { [[ "$1" != 100 ]]; }
@@ -340,6 +363,32 @@ test_firewall_preflight() {
   expect_fail keel_firewall_preflight
 }
 test_ssh_checks() {
+  (
+    mock_trust
+    keel_systemctl() {
+      case "$*" in
+        'is-active --quiet ssh.socket') return 0 ;;
+        *'RuntimeDirectory --value') echo sshd ;;
+        *'RuntimeDirectoryMode --value') echo "$mode" ;;
+        *) return 1 ;;
+      esac
+    }
+    mode=0777
+    expect_fail keel_recovery_runtime_dir "$scratch/sshd"
+    [[ ! -e "$scratch/sshd" ]]
+    mode=0755
+    keel_recovery_runtime_dir "$scratch/sshd"
+    assert_eq "$(stat -c %a "$scratch/sshd")" 755
+    ln -s "$scratch/sshd" "$scratch/alias"
+    expect_fail keel_recovery_runtime_dir "$scratch/alias"
+  )
+  (
+    keel_systemctl() { [[ "$3" == ssh.socket ]]; }
+    expect_fail keel_ssh_service_active 2> "$scratch/socket-warning"
+    grep -q 'sudo systemctl start ssh.service' "$scratch/socket-warning"
+    keel_systemctl() { [[ "$3" == ssh.service ]]; }
+    keel_ssh_service_active
+  )
   keel_effective_hardened $'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes'
   expect_fail keel_effective_hardened $'PermitRootLogin no\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes'
   expect_fail keel_effective_hardened $'PermitRootLogin no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes'
@@ -369,16 +418,19 @@ test_ssh_checks() {
   expect_fail keel_ssh_check
 }
 test_listener() {
+  KEEL_LOCAL_IP=203.0.113.2
   KEEL_LOCAL_PORT=2222
-  ss() { echo 'LISTEN 0 4096 [::]:2222 [::]:*'; }
+  keel_ss() { echo 'LISTEN 0 4096 [::]:2222 [::]:*'; }
   keel_listener_check
-  ss() { echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'; }
+  keel_ss() { echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'; }
   keel_listener_check
+  keel_ss() { echo "LISTEN 0 4096 127.0.0.1:2222 0.0.0.0:*"; }
+  expect_fail keel_listener_check
   KEEL_LOCAL_PORT=22
   expect_fail keel_listener_check
-  ss() { echo 'LISTEN 0 22 127.0.0.53:53 0.0.0.0:*'; }
+  keel_ss() { echo 'LISTEN 0 22 127.0.0.53:53 0.0.0.0:*'; }
   expect_fail keel_listener_check
-  ss() { echo 'ESTAB 0 0 192.0.2.1:22 192.0.2.2:54321'; }
+  keel_ss() { echo 'ESTAB 0 0 192.0.2.1:22 192.0.2.2:54321'; }
   expect_fail keel_listener_check
   keel_endpoint '[2001:db8::1]:2222' KEEL_LOCAL
   assert_eq "$KEEL_LOCAL_IP" 2001:db8::1
@@ -394,6 +446,23 @@ test_backup_restore() {
   cmp "$KEEL_TX/ufw-default" "$scratch/etc/default/ufw"
   [[ -f "$KEEL_TX/runtime/bin/keel" ]] || fail 'Missing pinned recovery.'
   keel_transaction_phase applying
+  local marker
+  for marker in ssh-presence ufw-status; do
+    mv "$KEEL_TX/$marker" "$scratch/held"
+    expect_fail keel_rollback
+    echo unknown > "$KEEL_TX/$marker"
+    expect_fail keel_rollback
+    [[ -f "$KEEL_STATE/pending" ]] || fail 'Lost recovery after incomplete metadata.'
+    assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+    assert_eq "$(cat "$scratch/ufw-state")" active
+    mv "$scratch/held" "$KEEL_TX/$marker"
+  done
+  mv "$KEEL_TX/ufw" "$KEEL_TX/held"
+  echo live > "$scratch/etc/ufw/live"
+  expect_fail keel_rollback
+  [[ -f "$scratch/etc/ufw/live" && -f "$KEEL_STATE/pending" ]] || fail 'Missing snapshot disturbed live UFW.'
+  assert_eq "$(cat "$scratch/ufw-state")" active
+  mv "$KEEL_TX/held" "$KEEL_TX/ufw"
   echo changed > "$scratch/etc/default/ufw"
   echo changed > "$scratch/etc/ufw/user.rules"
   echo new > "$scratch/etc/ufw/extra.rules"
@@ -404,6 +473,16 @@ test_backup_restore() {
   assert_eq "$(cat "$scratch/etc/ufw/user.rules")" 'original rule'
   assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
   [[ ! -e "$scratch/etc/ufw/extra.rules" && ! -e "$KEEL_STATE/pending" ]] || fail 'Incomplete restoration.'
+  # Older backups still use positive markers and lack explicit status files.
+  keel_backup_security
+  keel_atomic_write "$KEEL_TX/version" 1
+  rm "$KEEL_TX/ssh-presence" "$KEEL_TX/ufw-status"
+  touch "$KEEL_TX/had-ssh" "$KEEL_TX/ufw-was-active"
+  keel_transaction_phase applying
+  echo changed > "$KEEL_SSH_DROPIN"
+  keel_rollback
+  assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+  assert_eq "$(cat "$scratch/ufw-state")" active
   # Originally absent SSH file and inactive firewall remain absent/inactive.
   command rm "$KEEL_SSH_DROPIN"
   echo inactive > "$scratch/ufw-state"
@@ -418,17 +497,27 @@ test_scheduling() {
   fixture_config
   mock_host
   keel_backup_security
-  systemd-run() { return 1; }
+  keel_systemd_run() { return 1; }
   expect_fail keel_schedule_rollback
   keel_abort_unarmed
   [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Failed scheduling left pending state.'
   assert_eq "$(cat "$KEEL_TX/phase")" aborted
   keel_backup_security
-  systemd-run() { return 0; }
+  keel_systemd_run() { return 0; }
   keel_systemctl() { [[ "$1" != is-active ]]; }
   expect_fail keel_schedule_rollback
   keel_abort_unarmed
   [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Unverified timer left pending state.'
+  keel_backup_security
+  keel_systemctl() { return 0; }
+  keel_systemd_run() { printf '%s\n' "$@" > "$scratch/timer-args"; }
+  keel_schedule_rollback
+  grep -Fxq -- "--on-boot=$(( $(cat "$KEEL_TX/deadline") * 1000 / $(getconf CLK_TCK) ))ms" "$scratch/timer-args"
+  keel_abort_unarmed
+  keel_backup_security
+  echo 0 > "$KEEL_TX/deadline"
+  expect_fail keel_schedule_rollback
+  keel_abort_unarmed
 }
 secure_fixture() {
   fixture_config
@@ -440,6 +529,346 @@ secure_fixture() {
   keel_listener_check() { return 0; }
   keel_firewall_preflight() { return 0; }
   keel_yes() { return 0; }
+}
+# Guided changes reuse the real ticket, backup and recovery implementation. All
+# host-facing calls are mapped into fixtures or explicitly replaced below.
+configure_fixture() {
+  secure_fixture
+  mock_host
+  keel_verify_identity() { keel_load_config; }
+  keel_ssh_check() { return 0; }
+  keel_security_digest() { printf 'fixture-baseline\n'; }
+  keel_schedule_rollback() {
+    grep -qx 'KEEL_PROFILE=private' "$KEEL_CONFIG" || return 1
+    keel_transaction_phase armed
+  }
+  keel_reconnect_help() { :; }
+  keel_atomic_write "$KEEL_STATE/secured" "$(keel_config_digest)"
+  keel_atomic_write "$KEEL_STATE/managed-firewall" fixture-baseline
+  keel_atomic_write "$KEEL_STATE/managed-rules" "$(keel_desired_rules)"
+  keel_atomic_write "$KEEL_STATE/prepared" "$(keel_boot_id) 800 $(keel_config_digest)"
+}
+test_configure_input() {
+  configure_fixture
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
+  cp "$KEEL_STATE/verified" "$scratch/verified-before"
+  find "$KEEL_STATE" -type f -exec sh -c 'sha256sum "$@"' sh {} + | LC_ALL=C sort > "$scratch/state-before"
+  keel_backup_security() { fail 'Cancelled/invalid/unchanged selection reached backup.'; }
+  # Blank retains the current private profile; explicit private is also a no-op.
+  ( keel_configure <<< '' ) > "$scratch/configure-output"
+  ( keel_configure <<< 1 ) >> "$scratch/configure-output"
+  keel_yes() { return 1; }
+  ( keel_configure <<< 2 ) >> "$scratch/configure-output"
+  ( keel_configure < /dev/null ) >> "$scratch/configure-output" || :
+  expect_fail keel_configure <<< invalid
+  expect_fail keel_configure <<< $'4\n'
+  expect_fail keel_configure <<< $'4\n0/tcp'
+  expect_fail keel_configure <<< $'4\n65536/udp'
+  expect_fail keel_configure <<< $'4\n80/tcp;touch /tmp/unexpected'
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  cmp "$scratch/verified-before" "$KEEL_STATE/verified"
+  find "$KEEL_STATE" -type f -exec sh -c 'sha256sum "$@"' sh {} + | LC_ALL=C sort > "$scratch/state-after"
+  cmp "$scratch/state-before" "$scratch/state-after"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Declined configuration armed recovery.'
+  [[ -z "$(find "$KEEL_BACKUP" -mindepth 1 -print -quit)" ]] || fail 'Input-only path created a backup.'
+}
+test_configure_gates() {
+  configure_fixture
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  keel_backup_security() { fail 'Refused configuration reached backup.'; }
+  KEEL_CONNECTION_ID=other-connection
+  expect_fail keel_configure <<< 2
+  KEEL_CONNECTION_ID=conn-1 KEEL_LOCAL_PORT=22
+  expect_fail keel_configure <<< 2
+  KEEL_LOCAL_PORT=2222
+  keel_ticks() { echo 999999999; }
+  expect_fail keel_configure <<< 2
+  keel_ticks() { echo 1000; }
+  rm "$KEEL_STATE/verified"
+  expect_fail keel_configure <<< 2
+  keel_atomic_write "$KEEL_STATE/verified" "$(keel_boot_id) 900 $(keel_config_digest) conn-1 2222"
+  echo changed-intent > "$KEEL_STATE/secured"
+  expect_fail keel_configure <<< 2
+  keel_atomic_write "$KEEL_STATE/secured" "$(keel_config_digest)"
+  echo changed-firewall > "$KEEL_STATE/managed-firewall"
+  expect_fail keel_configure <<< 2
+  echo fixture-baseline > "$KEEL_STATE/managed-firewall"
+  keel_ssh_check() { return 1; }
+  expect_fail keel_configure <<< 2
+  keel_ssh_check() { return 0; }
+  echo 123-456-789 > "$KEEL_STATE/pending"
+  expect_fail keel_configure <<< 2
+  rm "$KEEL_STATE/pending"
+  keel_verify_identity() { keel_die 'Fixture cannot prove authentication.'; }
+  expect_fail keel_configure <<< 2
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+}
+test_configure_rollback() {
+  configure_fixture
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
+  # Failure after candidate publication must restore both policy and old intent.
+  keel_apply_security() {
+    grep -qx 'KEEL_PROFILE=web' "$KEEL_CONFIG" || return 1
+    echo changed > "$KEEL_SSH_DROPIN"
+    return 1
+  }
+  expect_fail keel_configure <<< 2
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Successful rollback left pending state.'
+  # Timer failure must leave the old intent untouched before any application.
+  configure_fixture
+  keel_schedule_rollback() { return 1; }
+  expect_fail keel_configure <<< 2
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Unarmed configuration retained pending state.'
+  # An independent timer/boot recovery must understand the same backup format.
+  keel_load_config
+  keel_backup_security configure
+  assert_eq "$(cat "$KEEL_TX/operation")" configure
+  cmp "$scratch/config-before" "$KEEL_TX/config-before"
+  cmp "$scratch/prepared-before" "$KEEL_TX/prepared-before"
+  keel_transaction_phase applying
+  KEEL_PROFILE=custom KEEL_CUSTOM=8080/tcp,51820/udp
+  keel_save_config
+  echo changed > "$KEEL_STATE/prepared"
+  keel_sshd() { return 1; }
+  expect_fail keel_rollback
+  [[ -e "$KEEL_STATE/pending" ]] || fail 'Failed configuration recovery discarded pending state.'
+  assert_eq "$(cat "$KEEL_TX/phase")" recovery_failed
+  keel_sshd() { return 0; }
+  keel_rollback
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Retried recovery left pending state.'
+  # Absence of a preexisting preparation marker is restored as absence.
+  rm "$KEEL_STATE/prepared"
+  keel_load_config
+  keel_backup_security configure
+  keel_transaction_phase applying
+  echo changed > "$KEEL_STATE/prepared"
+  keel_rollback
+  [[ ! -e "$KEEL_STATE/prepared" ]] || fail 'Recovery invented preparation evidence.'
+}
+test_configure_confirmation() {
+  configure_fixture
+  local original_digest new_digest
+  original_digest="$(keel_config_digest)"
+  keel_apply_security() {
+    [[ "$(cat "$KEEL_TX/phase")" == applying ]] || return 1
+    [[ "$(sha256sum "$KEEL_TX/config-before" | cut -d' ' -f1)" == "$original_digest" ]] || return 1
+    grep -qx 'KEEL_PROFILE=web' "$KEEL_CONFIG"
+  }
+  ( keel_configure <<< 2 ) > "$scratch/configure-output"
+  keel_transaction_load
+  assert_eq "$KEEL_TX_PHASE" awaiting_confirmation
+  keel_load_config
+  assert_eq "$KEEL_PROFILE" web
+  assert_eq "$KEEL_CUSTOM" ''
+  assert_eq "$KEEL_HOST" node
+  assert_eq "$KEEL_ADMIN" admin
+  assert_eq "$KEEL_TS:$KEEL_TS_MODE:$KEEL_LOCAL_PORT" no:openssh:2222
+  new_digest="$(keel_config_digest)"
+  [[ "$new_digest" != "$original_digest" ]] || fail 'Changed profile retained old intent digest.'
+  assert_eq "$(cat "$KEEL_STATE/secured")" "$original_digest"
+  grep -q " $new_digest$" "$KEEL_STATE/prepared"
+  # The old or multiplexed connection cannot approve the new intent.
+  KEEL_CONNECTION_START=900
+  expect_fail keel_confirm
+  [[ -f "$KEEL_STATE/pending" ]] || fail 'Old connection cleared configure recovery.'
+  KEEL_CONNECTION_START=1001
+  printf '\n' >> "$KEEL_CONFIG"
+  expect_fail keel_confirm
+  # Restore exact candidate bytes, then confirm on the newer authenticated path.
+  KEEL_PROFILE=web KEEL_CUSTOM=''
+  keel_save_config
+  keel_confirm
+  assert_eq "$(cat "$KEEL_STATE/secured")" "$new_digest"
+  assert_eq "$(cat "$KEEL_TX/phase")" committed
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Confirmed configuration left recovery pending.'
+  assert_eq "$(cat "$KEEL_STATE/managed-rules")" "$(printf 'public 2222/tcp\npublic 443/tcp\npublic 80/tcp')"
+}
+test_configure_recovery_metadata() {
+  configure_fixture
+  # Byte preservation includes historical files without a trailing newline.
+  printf '%s' "$(cat "$KEEL_CONFIG")" > "$scratch/no-newline-config"
+  mv "$scratch/no-newline-config" "$KEEL_CONFIG"
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
+  keel_backup_security configure
+  assert_eq "$(cat "$KEEL_TX/version")" 5
+  keel_transaction_phase applying
+  KEEL_PROFILE=web
+  keel_save_config
+  echo changed > "$KEEL_STATE/prepared"
+  rm "$KEEL_TX/operation"
+  expect_fail keel_rollback
+  [[ -e "$KEEL_STATE/pending" ]] || fail 'Missing configuration operation discarded pending state.'
+  grep -qx 'KEEL_PROFILE=web' "$KEEL_CONFIG"
+  echo configure > "$KEEL_TX/operation"
+  mv "$KEEL_TX/config-before" "$scratch/saved-config-backup"
+  expect_fail keel_rollback
+  [[ -e "$KEEL_STATE/pending" ]] || fail 'Missing intent backup discarded pending state.'
+  assert_eq "$(cat "$KEEL_TX/phase")" recovery_failed
+  cp "$scratch/saved-config-backup" "$KEEL_TX/config-before"
+  mv "$KEEL_TX/prepared-presence" "$scratch/saved-prepared-presence"
+  expect_fail keel_rollback
+  [[ -e "$KEEL_STATE/pending" && -e "$KEEL_STATE/prepared" ]] || fail 'Missing preparation-presence evidence discarded recovery state.'
+  echo invalid > "$KEEL_TX/prepared-presence"
+  expect_fail keel_rollback
+  [[ -e "$KEEL_STATE/pending" && -e "$KEEL_STATE/prepared" ]] || fail 'Invalid preparation-presence evidence discarded recovery state.'
+  cp "$scratch/saved-prepared-presence" "$KEEL_TX/prepared-presence"
+  keel_rollback
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Repaired recovery metadata could not restore intent.'
+}
+test_configure_tailnet_ports() {
+  configure_fixture
+  KEEL_TS=yes KEEL_LOCAL_IP=100.64.0.2
+  keel_save_config
+  keel_atomic_write "$KEEL_STATE/verified" "$(keel_boot_id) 900 $(keel_config_digest) conn-1 2222"
+  keel_atomic_write "$KEEL_STATE/secured" "$(keel_config_digest)"
+  keel_atomic_write "$KEEL_STATE/managed-rules" "$(keel_desired_rules)"
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  keel_backup_security() { fail 'Public management-port collision reached backup.'; }
+  expect_fail keel_configure <<< $'4\n2222/tcp'
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  KEEL_LOCAL_PORT=80
+  keel_atomic_write "$KEEL_STATE/verified" "$(keel_boot_id) 900 $(keel_config_digest) conn-1 80"
+  keel_atomic_write "$KEEL_STATE/managed-rules" "$(keel_desired_rules)"
+  expect_fail keel_configure <<< 2
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Management-port collision armed a transaction.'
+}
+test_configure_write_failure() {
+  local failure
+  for failure in config prepared applied-boundary applied-digest; do
+    (
+      configure_fixture
+      cp "$KEEL_CONFIG" "$scratch/config-before"
+      cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
+      rm -f "$scratch/write-failed" "$scratch/applied"
+      # Fail a single atomic publication; rollback's later restoration can retry.
+      mv() {
+        local destination="${!#}" reject=no
+        case "$failure:$destination" in
+          "config:$KEEL_CONFIG"|"prepared:$KEEL_STATE/prepared"|applied-boundary:*/applied-boundary|applied-digest:*/applied-digest) reject=yes ;;
+        esac
+        if [[ "$reject" == yes && ! -e "$scratch/write-failed" ]]; then
+          touch "$scratch/write-failed"
+          return 1
+        fi
+        command mv "$@"
+      }
+      keel_apply_security() { touch "$scratch/applied"; }
+      expect_fail keel_configure <<< 2
+      [[ -e "$scratch/write-failed" ]] || fail "Did not exercise $failure publication failure."
+      if [[ "$failure" == config || "$failure" == prepared ]]; then
+        [[ ! -e "$scratch/applied" ]] || fail 'Policy apply ran after failed intent save.'
+      fi
+      cmp "$scratch/config-before" "$KEEL_CONFIG"
+      cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+      [[ ! -e "$KEEL_STATE/pending" ]] || fail "Recovered $failure publication retained pending state."
+    )
+  done
+}
+test_configure_interruption() {
+  configure_fixture
+  cp "$KEEL_CONFIG" "$scratch/config-before"
+  cp "$KEEL_STATE/prepared" "$scratch/prepared-before"
+  local rc=0
+  keel_apply_security() { kill -TERM "$BASHPID"; }
+  ( keel_configure <<< 2 ) > "$scratch/configure-output" || rc=$?
+  assert_eq "$rc" 143
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Signal recovery left pending intent.'
+  configure_fixture
+  keel_apply_security() { kill -KILL "$BASHPID"; }
+  rc=0
+  ( keel_configure <<< 2 ) > "$scratch/configure-output" || rc=$?
+  assert_eq "$rc" 137
+  [[ -e "$KEEL_STATE/pending" ]] || fail 'Untrappable interruption lost pending recovery.'
+  grep -qx 'KEEL_PROFILE=web' "$KEEL_CONFIG"
+  # Simulate the independent timer/boot entry reaching the common recovery code.
+  keel_rollback
+  cmp "$scratch/config-before" "$KEEL_CONFIG"
+  cmp "$scratch/prepared-before" "$KEEL_STATE/prepared"
+  [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Independent recovery left pending intent.'
+}
+test_configure_transitions() {
+  local mode
+  for mode in no:openssh yes:openssh yes:tailscale-ssh; do
+    (
+      configure_fixture
+      # Authentication is a fixture here; actual mode-specific evidence parsers
+      # remain covered by the dedicated OpenSSH/Tailscale regression cases.
+      KEEL_TS="${mode%:*}" KEEL_TS_MODE="${mode#*:}"
+      [[ "$KEEL_TS" == no ]] || KEEL_LOCAL_IP=100.64.0.2
+      keel_save_config
+      keel_atomic_write "$KEEL_STATE/prepared" "$(keel_boot_id) 800 $(keel_config_digest)"
+      keel_atomic_write "$KEEL_STATE/secured" "$(keel_config_digest)"
+      keel_atomic_write "$KEEL_STATE/managed-rules" "$(keel_desired_rules)"
+      local fixture_ticks=1000 step_digest step expected_scope=public management_command='allow 2222/tcp'
+      local -a selections=(2 $'4\n8080/tcp,51820/udp' 1) profiles=(web custom private)
+      [[ "$KEEL_TS" == no ]] || { expected_scope=tailscale; management_command='allow in on tailscale0 to any port 2222 proto tcp'; }
+      keel_ticks() { printf '%s\n' "$fixture_ticks"; }
+      keel_write_ssh() { :; }
+      keel_schedule_rollback() {
+        [[ "$(keel_config_digest)" == "$step_digest" ]] || return 1
+        keel_transaction_phase armed
+      }
+      keel_ufw() {
+        printf '%s\n' "$*" >> "$scratch/transition-commands"
+        [[ "$1" != status ]] || printf 'Status: active\n'
+        return 0
+      }
+      KEEL_CONNECTION_START=900
+      keel_verify > "$scratch/transition-verify"
+      for step in 0 1 2; do
+        step_digest="$(keel_config_digest)"
+        : > "$scratch/transition-commands"
+        ( keel_configure <<< "${selections[$step]}" ) > "$scratch/transition-output"
+        keel_load_config
+        assert_eq "$KEEL_PROFILE" "${profiles[$step]}"
+        assert_eq "$KEEL_TS:$KEEL_TS_MODE:$KEEL_LOCAL_PORT" "$mode:2222"
+        grep -Fqx "$management_command" "$scratch/transition-commands"
+        if grep -Eq '^--force delete allow .*2222' "$scratch/transition-commands"; then
+          fail 'Configuration transition removed management access.'
+        fi
+        awk '/^allow / {last_add=NR} /^--force delete allow / {if (!first_delete) first_delete=NR}
+          END {if (first_delete && last_add >= first_delete) exit 1}' "$scratch/transition-commands" ||
+          fail 'Obsolete rule removed before replacement rules were added.'
+        case "$step" in
+          0)
+            grep -qx 'allow 80/tcp' "$scratch/transition-commands"
+            grep -qx 'allow 443/tcp' "$scratch/transition-commands" ;;
+          1)
+            grep -qx 'allow 8080/tcp' "$scratch/transition-commands"
+            grep -qx 'allow 51820/udp' "$scratch/transition-commands"
+            grep -qx -- '--force delete allow 80/tcp' "$scratch/transition-commands"
+            grep -qx -- '--force delete allow 443/tcp' "$scratch/transition-commands" ;;
+          2)
+            grep -qx -- '--force delete allow 8080/tcp' "$scratch/transition-commands"
+            grep -qx -- '--force delete allow 51820/udp' "$scratch/transition-commands" ;;
+        esac
+        fixture_ticks=$((fixture_ticks + 100))
+        KEEL_CONNECTION_START="$fixture_ticks" KEEL_CONNECTION_ID="fixture-$mode-$step"
+        keel_confirm > "$scratch/transition-confirm"
+        assert_eq "$(cat "$KEEL_STATE/secured")" "$(keel_config_digest)"
+        grep -Fqx "$expected_scope 2222/tcp" "$KEEL_STATE/managed-rules"
+        [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Confirmed transition retained pending recovery.'
+        keel_verify > "$scratch/transition-verify"
+      done
+      assert_eq "$(cat "$KEEL_STATE/managed-rules")" "$expected_scope 2222/tcp"
+    )
+  done
 }
 test_partial_apply() {
   secure_fixture
@@ -501,7 +930,13 @@ test_rollback_failure() {
 }
 test_rollback_race() {
   confirm_fixture
-  keel_transaction_phase committed
+  ( keel_finish_commit() { return 1; }; expect_fail keel_confirm )
+  assert_eq "$(cat "$KEEL_TX/phase")" committed
+  [[ -f "$KEEL_STATE/pending" ]] || fail 'Interrupted publication lost pending state.'
+  mv "$KEEL_TX/confirmed-managed-rules" "$KEEL_TX/saved"
+  expect_fail keel_rollback
+  [[ -f "$KEEL_STATE/pending" ]] || fail 'Incomplete baseline lost pending state.'
+  mv "$KEEL_TX/saved" "$KEEL_TX/confirmed-managed-rules"
   keel_restore_security() { fail 'Committed transaction was rolled back.'; }
   keel_rollback
   [[ ! -f "$KEEL_STATE/pending" ]] || fail 'Terminal decision not cleaned up.'
@@ -533,6 +968,21 @@ test_stale_verification() {
   KEEL_CONNECTION_ID=conn-1
   printf '\n' >> "$KEEL_CONFIG"
   expect_fail keel_secure
+}
+test_secure_scope() {
+  secure_fixture
+  KEEL_TS=yes KEEL_PROFILE=custom KEEL_CUSTOM=02222/tcp
+  keel_run_security_transaction() { fail 'Unsafe scope reached transaction.'; }
+  expect_fail keel_secure
+  KEEL_LOCAL_PORT=443 KEEL_PROFILE=web KEEL_CUSTOM=''
+  keel_atomic_write "$KEEL_STATE/verified" "$(keel_boot_id) 900 $(keel_config_digest) conn-1 443"
+  expect_fail keel_secure
+  KEEL_PROFILE=custom KEEL_CUSTOM=443/udp
+  keel_check_application_scope "$(keel_desired_rules)"
+  touch "$KEEL_STATE/docker-guard"
+  expect_fail keel_secure
+  KEEL_PROFILE=private
+  keel_check_application_scope "$(keel_desired_rules)"
 }
 test_public_port() {
   secure_fixture
@@ -567,13 +1017,29 @@ test_public_port() {
   grep -qx 'allow in on tailscale0 to any port 2222 proto tcp' "$scratch/ufw-commands"
 }
 test_concurrency() {
-  # Real flock, no host state: a second mutator cannot enter until release.
-  local fd
-  exec {fd}>"$scratch/lock"
-  flock -n "$fd"
-  if bash -c 'exec 9>"$1"; flock -n 9' bash "$scratch/lock"; then fail 'Concurrent lock succeeded.'; fi
-  exec {fd}>&-
-  bash -c 'exec 9>"$1"; flock -n 9' bash "$scratch/lock"
+  local child coordinator _i
+  keel_setup_dirs() { :; }
+  expect_fail keel_lock  # Untrusted /tmp ancestry, even when running as root.
+  mock_trust
+  (
+    keel_lock
+    # shellcheck disable=SC2016 # PID and argument belong to the child.
+    keel_bounded 10s sh -c 'echo "$$" > "$1"; exec sleep 8' sh "$scratch/child" |
+      keel_bounded 10s cat
+  ) &
+  coordinator=$!
+  for _i in {1..100}; do [[ ! -s "$scratch/child" ]] || break; sleep 0.02; done
+  read -r child < "$scratch/child"
+  if flock -n "$KEEL_STATE/lock" true; then fail 'Concurrent lock succeeded.'; fi
+  kill -KILL "$coordinator"
+  wait "$coordinator" 2>/dev/null || true
+  kill -0 "$child"
+  flock -w 1 "$KEEL_STATE/lock" true || fail 'Orphan retained lock.'
+  kill "$child" 2>/dev/null || true
+  keel_lock
+  keel_bounded 2s true
+  if flock -n "$KEEL_STATE/lock" true; then fail 'Probe released owner lock.'; fi
+  exec {KEEL_LOCK_FD}>&-
 }
 test_tailscale_pty() {
   fixture_config
@@ -631,6 +1097,42 @@ JSON
   keel_boot_id() { echo fixture-boot; }
   printf 'fixture-boot 4000 %s\n' "$(keel_config_digest)" > "$scratch/applied-boundary"
   expect_fail keel_after_boundary "$scratch/applied-boundary"
+}
+test_digest_failure() {
+  (
+    # The downstream checksum tool still succeeds when UFW exits nonzero.
+    sha256sum() {
+      if (( $# )); then printf '%s\n' "$1"; else command sha256sum; fi
+    }
+    keel_ufw() { echo 'Status: active'; return 1; }
+    if keel_security_digest > "$scratch/hash"; then fail 'Accepted truncated UFW output.'; fi
+    [[ ! -s "$scratch/hash" ]] || fail 'Failed probe emitted a digest.'
+    keel_ufw() { echo 'Status: inactive'; }
+    expect_fail keel_security_digest
+    keel_ufw() { :; }
+    expect_fail keel_security_digest
+  )
+  (
+    secure_fixture
+    mock_host
+    keel_schedule_rollback() { keel_transaction_phase armed; }
+    keel_apply_security() { echo changed > "$KEEL_SSH_DROPIN"; }
+    keel_security_digest() { echo baseline; return 1; }
+    expect_fail keel_secure
+    [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Evidence failure did not roll back.'
+    assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+    grep -qx rolled_back "$KEEL_BACKUP"/*/phase
+  )
+  confirm_fixture
+  (
+    keel_security_digest() { echo baseline; return 1; }
+    expect_fail keel_confirm
+    expect_fail keel_security_matches "$KEEL_TX/applied-digest"
+  )
+  [[ -f "$KEEL_STATE/pending" && ! -e "$KEEL_STATE/secured" ]] || fail 'Lost recovery after failed inspection.'
+  assert_eq "$(cat "$KEEL_TX/phase")" awaiting_confirmation
+  keel_confirm
+  assert_eq "$(cat "$KEEL_TX/phase")" committed
 }
 test_digest_locale() {
   printf 'fixture\n' > "$KEEL_SSH_DROPIN"

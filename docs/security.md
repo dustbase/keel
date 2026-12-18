@@ -14,6 +14,15 @@ privileged SSH server process. Local shells, unrelated tmux/screen servers, and
 unsupported launchers fail closed. Actual sudo execution proves permission;
 membership in a group alone is insufficient.
 
+Use a separate client for verification and confirmation. Keel rejects
+loopback, link-local and host-owned source addresses, unavailable route data
+and mismatches between the selected path, destination interface and return
+route. Tailnet proof also requires a peer address in the local daemon's
+running network map. Subnet-routed clients and asymmetric routing can fail
+these checks. NAT hairpinning or a proxy that rewrites the source to an
+external address can hide the true origin. Keep console access and test the
+real administrative path independently.
+
 For OpenSSH, the accepted connection must belong to a root sshd ancestor with an
 established kernel TCP socket. Its trusted journald records (`_PID`, `_UID=0`,
 `_EXE`, current boot) must show `Accepted publickey` for the administrator and the
@@ -27,7 +36,10 @@ ancestry, parented by the root systemd tailscaled daemon, directly or through it
 per-connection SSH monitor. It reads connection metadata from that privileged
 server-created process, checks the selected administrator against a matching
 trusted daemon `ssh-conn-…: handling conn: SOURCE->USER@DESTINATION` journal event,
-and checks that Tailscale SSH is enabled. The earliest matching connection event
+and checks that Tailscale SSH is enabled. Duplicate connection fields are
+refused. The environment adapter requires a subsequent session-start event
+for the same connection ID. The PTY adapter links the session to the
+privileged login terminal. The earliest matching connection event
 supplies the age, so a new multiplexed session is not treated as new authentication.
 If a source/destination tuple was reused during the same daemon lifetime, Keel
 conservatively uses the oldest matching event; reconnect with a different tuple.
@@ -72,7 +84,34 @@ Tailscale SSH uses a separate server. Disabling root/password login in OpenSSH
 says nothing about tailnet root authorization. Keel never edits tailnet policies;
 restrict them to the intended administrator and devices before verification.
 
+Both `secure` after preparation and `configure` reject public TCP rules on
+the verified Tailscale management port, including normalized custom ports.
+With a recorded Docker guard, review and migrate the guard before selecting
+web or custom access. Rerunning preparation cannot bypass these checks.
+
 ## Recovery and network limits
+
+`keel configure` uses the same connection proof and verification-ticket checks as
+hardening. Run `keel verify`, then `keel configure` without sudo in that same
+administrator connection. It additionally requires a matching confirmed baseline,
+so it cannot silently adopt unrelated intent or local SSH/UFW changes. Only the
+application profile and custom application ports can change; the administrator,
+keys, hostname, SSH authentication mode and management path remain fixed. The
+shared apply path revalidates and reapplies the same OpenSSH hardening policy;
+it does not select a new SSH mode or listener port.
+
+Candidate rules are previewed before any mutation. In Tailscale modes, public TCP
+application rules matching the verified management port are refused, including
+web when management uses 80/443. Calling that an application rule must not bypass
+the boundary around management-access changes. Tailnet grants and Docker remain
+separate controls regardless of the selected profile.
+
+The transaction saves prior intent and preparation evidence before publishing
+pending recovery. Only after rollback is armed can it persist candidate intent
+and apply policy. A fresh post-change connection must confirm within the recovery
+window. Rollback restores the previous intent/preparation together with SSH/UFW;
+restoration failures retain pending state and backups. Neither cancellation nor
+an identical selection invalidates the current evidence or starts recovery.
 
 See [recovery](recovery.md) for transaction behavior. A functioning host, storage,
 systemd and SSH/firewall tools are required. Host failure, a broken recovery runtime,
@@ -151,3 +190,28 @@ proven connection destination. It also prints the full DNS name and an IP fallba
 Clients without a tailnet DNS search domain may need the full name; client DNS
 resolution is not established by this server-side check. No name replaces
 authentication or connection-freshness evidence.
+
+## Private Docker host ports
+
+The optional guard needs the local rootful Docker daemon managed by
+docker.service, /usr/sbin/nft, the normal tailscale0 interface and an
+unchanged Keel SSH/UFW baseline. It supports first installation only.
+Existing custom firewall services and foreign tables stay operator-managed.
+Review any original-destination drops manually. Doctor uses heuristics and
+cannot reconstruct every chain jump, namespace, earlier exception or backend.
+
+Keel installs /etc/keel/docker-guard.nft and a Docker unit drop-in at
+/etc/systemd/system/docker.service.d/90-keel-guard.conf. The drop-in uses
+[ExecStartPre](https://man7.org/linux/man-pages/man5/systemd.service.5.html)
+so Docker startup fails if the guard cannot load. Keep this dependency in
+mind during package changes. The running daemon does not need a restart.
+
+The dedicated inet keel_docker table uses prerouting priority -150 after
+connection tracking and before destination translation. A
+[local destination lookup](https://netfilter.org/projects/nftables/manpage.html)
+covers IPv4 and IPv6 host ports without matching arbitrary forwarded web
+traffic. Containers calling the host's own ports through a bridge can be
+blocked. Tailnet grants still control which peers can connect. Direct routing
+to container addresses, other ports and alternate namespaces need separate
+controls. A ruleset flush requires investigation. There is no background
+reconciler. Use DNS-01 for private certificates when HTTP-01 cannot work.

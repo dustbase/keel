@@ -7,13 +7,20 @@ cd "$(dirname "$0")/.."
 source lib/common.sh
 # shellcheck source=lib/doctor.sh
 source lib/doctor.sh
+# shellcheck source=lib/guard.sh
+source lib/guard.sh
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+KEEL_STATE="$scratch"
+KEEL_GUARD_FILE="$scratch/guard.nft"
+KEEL_GUARD_HOOK="$scratch/guard.conf"
+keel_docker_filter_rules() { cat "$scratch/$1"; }
+keel_nft() { cat "$scratch/nft"; }
 docker() { fail 'Unexpected real Docker invocation.'; }
 # Check the real transport wrapper before overriding its I/O.
 (
-  timeout() { printf '%s\n' "$@" > "$scratch/transport"; }
+  keel_bounded() { printf '%s\n' "$@" > "$scratch/transport"; }
   DOCKER_HOST=tcp://do-not-connect.invalid:2375 DOCKER_CONTEXT=remote keel_docker_query info
 )
 grep -qx 'unix:///var/run/docker.sock' "$scratch/transport"
@@ -111,3 +118,19 @@ grep -q 'Docker CLI unavailable' "$scratch/report"
 )
 grep -q 'No prepared application profile' "$scratch/report"
 printf 'PASS: Docker doctor bindings, profile comparisons, backend/Swarm reporting, malformed/unavailable data and local-only read transport\n'
+cat > "$scratch/iptables-save" <<'RULES'
+:DOCKER-USER - [0:0]
+-A FORWARD -j DOCKER-USER
+-A DOCKER-USER -j CUSTOM
+-A CUSTOM -m conntrack --ctorigdstport 443 -j DROP
+RULES
+printf ':DOCKER-USER - [0:0]\n-A FORWARD -j DOCKER-USER\n' > "$scratch/ip6tables-save"
+printf 'tcp dport 443 fib daddr type local counter drop comment "private-marker"\n' > "$scratch/nft"
+report private ''
+grep -q 'IPv4 original destination port drop' "$scratch/report"
+grep -q 'IPv6 DOCKER-USER has no filtering' "$scratch/report"
+grep -q 'local-destination drops' "$scratch/report"
+if grep -q private-marker "$scratch/report"; then fail 'Raw firewall data leaked.'; fi
+sed -i 's/--ctorigdstport/--ctstate DNAT --ctdir ORIGINAL --ctorigdstport/' "$scratch/iptables-save"
+report private ''
+if grep -q 'original destination port drop' "$scratch/report"; then fail 'DNAT-scoped rule flagged.'; fi

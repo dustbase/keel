@@ -50,7 +50,7 @@ no-op apart from repairing its command symlink. Untrusted layouts or unrelated
 `keel` commands are refused. Automatic updates require Python 3 and Linux atomic
 directory exchange; Keel refuses an unsupported exchange instead of replacing
 files sequentially. The preview's runtime
-pin is `dd51d3acbcf4a27cb65c04d0f97ea8b5ff826889`; updating it requires reviewing
+pin is `e0fddedd2696db22d0c4ae414a2d46ab2fdab1e1`; updating it requires reviewing
 the new runtime and updating its archive checksum together.
 
 Updates preserve settings, accounts, keys, and SSH/firewall configuration, and
@@ -193,6 +193,33 @@ IPv4/IPv6 probes and review of network drivers/direct routing are still required
 See Docker's [firewall](https://docs.docker.com/engine/network/packet-filtering-firewalls/)
 and [Swarm publication](https://docs.docker.com/engine/swarm/ingress/) documentation.
 
+### Optional private Docker ports
+
+Run `sudo keel doctor` first. It checks both iptables families for broad
+original-port drops that can break builds, reports nftables local-destination
+filters, and checks Keel's own guard for drift. An empty DOCKER-USER chain
+alone tells you very little about other filters.
+
+After confirming a private or tunnel profile over Tailscale, use the same
+administrator login for `keel verify` and **one** of these commands.
+
+| Command | Host ports restricted to Tailscale and loopback |
+| --- | --- |
+| `keel docker-guard web` | TCP 80 and 443, UDP 443 |
+| `keel docker-guard dashboard` | TCP 3000 |
+| `keel docker-guard both` | All four bindings |
+
+This experimental command affects every listener on those ports, including
+non-Docker services. Check for public routes, HTTP-01 renewals, LAN clients
+and container-to-host callbacks first. Leave existing custom guards in place.
+See [requirements and limits](docs/security.md#private-docker-host-ports).
+
+Keep the original session open. Check the application over Tailscale, outbound
+HTTPS from a container and a build, and denials from outside the tailnet.
+For exit nodes, check a client's public egress address. In a fresh SSH login,
+run `keel confirm` within five minutes. If a check fails, use
+`sudo keel rollback` while pending. Doctor never runs active network tests.
+
 ## Firewall profiles and boundaries
 
 - **Private (default):** no public application ports.
@@ -208,6 +235,30 @@ hardening. Known Keel rules can be reused when their confirmed baseline matches.
 changes add replacement access first, then remove obsolete Keel-managed rules;
 unknown rules are never silently adopted.
 
+To change the application profile or custom application ports on an already
+confirmed host, run these commands **without sudo from the same administrator
+SSH connection**:
+
+```bash
+keel verify
+keel configure
+```
+
+`configure` requires a confirmed baseline that still matches the current intent
+and local SSH/UFW state. It shows the current settings, offers private, web,
+tunnel or custom ports, then previews rule additions and removals before asking
+to apply. Declining or choosing identical settings leaves the configuration and
+recovery state unchanged. It does not change accounts, keys, hostname, SSH mode
+or tailnet policy. In Tailscale modes, a public application TCP rule matching the
+verified management port is refused; this includes web on an SSH port of 80/443.
+
+Applying arms the existing five-minute recovery window and saves the previous
+intent and preparation evidence as well as SSH/UFW state. Keep this connection
+open, establish another genuinely new connection using the printed instructions,
+and run `keel confirm` there. Failed or expired confirmation leaves recovery
+available; rollback restores the previous profile and preparation evidence too.
+Configuration changes do not rerun additive preparation.
+
 **Tailnet grants and Tailscale's networking rules are separate policy layers.**
 Do not infer tailnet service isolation from UFW alone. **Docker-published ports can
 bypass UFW.** Keel does not manage Docker networking, provider firewalls, or tunnel
@@ -222,6 +273,8 @@ SSH drop-in presence/content, all UFW files, `/etc/default/ufw`, and original UF
 status, plus a pinned runtime. A checked systemd timer is armed before restrictive
 writes; an installed boot service handles unfinished transactions after reboot.
 Recovery failures retain pending state and backups instead of reporting success.
+Application-profile transactions also snapshot configuration and preparation
+evidence so restored firewall rules and saved intent remain consistent.
 
 Preparation is additive and can be rerun after partial failure; package installs,
 accounts, hostname and Tailscale enrollment are not globally rolled back. Keel

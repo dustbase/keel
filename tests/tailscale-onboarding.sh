@@ -23,7 +23,7 @@ keel_record_boundary() { printf 'new-boundary\n'; }
 keel_atomic_write() { printf '%s\n' "$2" > "$1"; }
 questions=0 decline=0 result=success evidence=none
 keel_yes() { questions=$((questions + 1)); (( questions != decline )); }
-tailscale() {
+keel_ts() {
   case "$*" in
     'debug prefs') cat "$scratch/prefs" ;;
     'set --ssh')

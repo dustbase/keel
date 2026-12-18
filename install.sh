@@ -2,8 +2,8 @@
 # Public bootstrap: installs a reviewed runtime; never applies hardening.
 set -Eeuo pipefail
 umask 077
-readonly KI_REF=dd51d3acbcf4a27cb65c04d0f97ea8b5ff826889
-readonly KI_SHA256=7a3fde1c71efa6d0be31980314bb71cb27a7e977ca5ef51c764e742b1f9d438b
+readonly KI_REF=e0fddedd2696db22d0c4ae414a2d46ab2fdab1e1
+readonly KI_SHA256=d7dba3c070f0d79261ee65c45e6ede32937f02a152ee263a214d7a4a3a2e8def
 readonly KI_URL="https://codeload.github.com/dustbase/keel/tar.gz/$KI_REF"
 readonly KI_ROOT="keel-$KI_REF"
 KI_MODULES=(common doctor keys prepare security session ssh transaction)
@@ -44,13 +44,18 @@ ki_validate_archive() {
   done <<< "$types"
 }
 ki_validate_payload() {
-  local source="$1" module count
+  local source="$1" module count expected="${#KI_MODULES[@]}"
   [[ -f "$source/bin/keel" && ! -L "$source/bin/keel" && -d "$source/lib" && ! -L "$source/lib" ]] || return 1
   for module in "${KI_MODULES[@]}"; do
     [[ -f "$source/lib/$module.sh" && ! -L "$source/lib/$module.sh" ]] || return 1
   done
+  # Some previously installed runtimes predate the guard module.
+  if grep -Fq '/lib/guard.sh' "$source/bin/keel"; then
+    [[ -f "$source/lib/guard.sh" && ! -L "$source/lib/guard.sh" ]] || return 1
+    expected=$((expected + 1))
+  fi
   count="$(find "$source/lib" -mindepth 1 -maxdepth 1 | wc -l)" || return 1
-  (( count == ${#KI_MODULES[@]} ))
+  (( count == expected ))
 }
 ki_existing_matches() {
   local source="$1" target="$2" module
@@ -58,6 +63,9 @@ ki_existing_matches() {
      -f "$target/bin/keel" && ! -L "$target/bin/keel" ]] || return 1
   ki_validate_payload "$target" || return 1
   cmp -s "$source/bin/keel" "$target/bin/keel" || return 1
+  if [[ -f "$source/lib/guard.sh" ]]; then
+    cmp -s "$source/lib/guard.sh" "$target/lib/guard.sh" || return 1
+  fi
   for module in "${KI_MODULES[@]}"; do
     cmp -s "$source/lib/$module.sh" "$target/lib/$module.sh" || return 1
   done
@@ -143,6 +151,34 @@ ki_upgrade_runtime() {
   keel_atomic_write "$backup/status" 'complete; runtime contains the previous installation' || return 1
   ki_print PASS "Updated Keel. Previous runtime retained at $backup/runtime"
 }
+ki_check_command() {
+  local link="$1" target="$2"
+  if [[ -e "$link" || -L "$link" ]]; then
+    [[ -L "$link" && "$(readlink "$link")" == "$target" ]] ||
+      { ki_die 'Existing keel command is not the expected installation; nothing replaced.'; return 1; }
+  fi
+}
+# Called under the Keel lock for both a reviewed checkout and a verified archive.
+ki_publish_runtime() {
+  local payload="$1"
+  ki_no_pending /var/lib/keel || return 1
+  ki_validate_payload "$payload" || return 1
+  keel_trusted_path /usr/local/bin || { ki_die 'Untrusted /usr/local/bin.'; return 1; }
+  ki_check_command /usr/local/bin/keel /opt/keel/bin/keel || return 1
+  if [[ -e /opt/keel || -L /opt/keel ]]; then
+    ki_trusted_runtime /opt/keel || { ki_die 'Untrusted or unsupported installed runtime; nothing replaced.'; return 1; }
+    if ki_existing_matches "$payload" /opt/keel; then
+      ln -sfn /opt/keel/bin/keel /usr/local/bin/keel || return 1
+      ki_print INFO 'The pinned runtime is already installed.'
+    else
+      ki_upgrade_runtime "$payload" /opt/keel /usr/local/bin/keel /var/lib/keel || return 1
+    fi
+  else
+    keel_trusted_path /opt || { ki_die 'Untrusted /opt.'; return 1; }
+    ki_install_runtime "$payload" /opt/keel /usr/local/bin/keel || return 1
+    ki_print PASS 'Installed Keel at /usr/local/bin/keel.'
+  fi
+}
 ki_main() {
   local init=no existing=no arg command payload
   for arg in "$@"; do
@@ -190,25 +226,8 @@ ki_main() {
   source "$payload/lib/common.sh"
   keel_lock || return 1
   ki_no_pending /var/lib/keel || return 1
-  keel_trusted_path /usr/local/bin || { ki_die 'Untrusted /usr/local/bin.'; return 1; }
-  if [[ -e /usr/local/bin/keel || -L /usr/local/bin/keel ]]; then
-    [[ -L /usr/local/bin/keel && "$(readlink /usr/local/bin/keel)" == /opt/keel/bin/keel ]] ||
-      { ki_die 'Existing keel command is not the expected installation; nothing replaced.'; return 1; }
-  fi
-  if [[ -e /opt/keel || -L /opt/keel ]]; then
-    existing=yes
-    ki_trusted_runtime /opt/keel || { ki_die 'Untrusted or unsupported installed runtime; nothing replaced.'; return 1; }
-    if ki_existing_matches "$payload" /opt/keel; then
-      ln -sfn /opt/keel/bin/keel /usr/local/bin/keel || return 1
-      ki_print INFO 'The pinned runtime is already installed.'
-    else
-      ki_upgrade_runtime "$payload" /opt/keel /usr/local/bin/keel /var/lib/keel || return 1
-    fi
-  else
-    keel_trusted_path /opt || { ki_die 'Untrusted /opt.'; return 1; }
-    ki_install_runtime "$payload" /opt/keel /usr/local/bin/keel || return 1
-    ki_print PASS 'Installed Keel at /usr/local/bin/keel.'
-  fi
+  [[ ! -e /opt/keel ]] || existing=yes
+  ki_publish_runtime "$payload" || return 1
   exec {KEEL_LOCK_FD}>&-
   ki_cleanup
   trap - EXIT INT HUP TERM
