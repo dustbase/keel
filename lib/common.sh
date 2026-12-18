@@ -223,6 +223,13 @@ keel_save_config() {
   for key in "${KEEL_FIELDS[@]}"; do content+="$key=${!key}"$'\n'; done
   keel_atomic_write "$KEEL_CONFIG" "${content%$'\n'}"
 }
+keel_security_matches() {
+  local expected observed
+  [[ -f "$1" ]] || return 1
+  expected="$(cat "$1")" || return 1
+  observed="$(keel_security_digest)" || return 1
+  [[ -n "$observed" && "$observed" == "$expected" ]]
+}
 keel_config_digest() { sha256sum "$KEEL_CONFIG" | cut -d' ' -f1; }
 keel_boot_id() { cat /proc/sys/kernel/random/boot_id; }
 keel_ticks() {

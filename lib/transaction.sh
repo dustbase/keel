@@ -279,13 +279,22 @@ keel_transaction_exit() {
 keel_security_digest() {
   # Fingerprints must not depend on the SSH client's forwarded locale or TTY.
   local -x LC_ALL=C COLUMNS=80 TERM=dumb
-  local file
-  {
-    for file in "$KEEL_SSH_DROPIN" /etc/default/ufw /etc/ufw/*; do
-      [[ ! -f "$file" ]] || sha256sum "$file" || return 1
-    done
-    keel_ufw status verbose || return 1
-  } | sha256sum | cut -d' ' -f1
+  local file digest
+  # A downstream hash can succeed on partial input. Publish nothing unless
+  # every file read and the UFW query succeeded.
+  digest="$(
+    set -o pipefail
+    {
+      for file in "$KEEL_SSH_DROPIN" /etc/default/ufw /etc/ufw/*; do
+        [[ ! -f "$file" ]] || sha256sum "$file" || return 1
+      done
+      # Preserve the existing hash input, including trailing blank lines.
+      keel_ufw status verbose | awk 'NR == 1 { active = ($0 == "Status: active") }
+        { print } END { if (!active) exit 1 }' || return 1
+    } | sha256sum | cut -d' ' -f1
+  )" || return 1
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
 }
 keel_status() {
   if keel_transaction_load; then

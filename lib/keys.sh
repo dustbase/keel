@@ -33,7 +33,15 @@ keel_account_keys() {
   # shellcheck disable=SC2016
   runuser -u "$user" -- timeout --kill-after=2s 5s sh -c '
     set -eu
-    test ! -L "${1%/*}" && test ! -L "$1" || exit 1
+    dir=${1%/*}
+    # A failed lookup under a non-searchable directory is not proof of absence.
+    test -x "${dir%/*}"
+    test ! -L "$dir"
+    if test -e "$dir"; then
+      test -d "$dir"
+      test -x "$dir"
+    fi
+    test ! -L "$1"
     if test ! -e "$1"; then test "$2" = copy; exit; fi
     test -f "$1"
     case "$2" in
@@ -57,7 +65,7 @@ keel_add_key() {
   done
 }
 keel_keys_setup() (
-  local original="$1" admin="$2" original_home admin_home stage='' source_keys='' line
+  local original="$1" admin="$2" original_home admin_home stage='' source_keys='' line original_digest
   # Scope cleanup to this helper, including early failures and cancelled input.
   # A subshell preserves the caller's EXIT/recovery trap.
   trap 'rm -f -- "$stage" "$source_keys"' EXIT
@@ -69,6 +77,7 @@ keel_keys_setup() (
   chmod 600 "$stage" "$source_keys" || keel_die 'Cannot protect key staging files.'
   # Read/write user-controlled paths with that user's privileges, never root.
   keel_account_keys "$admin" "$admin_home/.ssh/authorized_keys" copy > "$stage" || keel_die 'Cannot read destination keys.'
+  original_digest="$(sha256sum < "$stage")" || keel_die 'Cannot fingerprint destination keys.'
   keel_account_keys "$original" "$original_home/.ssh/authorized_keys" copy > "$source_keys" || keel_die 'Cannot read original keys.'
   echo "Original account keys ($original):"; keel_key_display "$source_keys"
   echo "Destination account keys ($admin):"; keel_key_display "$stage"
@@ -87,17 +96,29 @@ keel_keys_setup() (
   elif keel_yes 'Add another public key?'; then keel_add_key "$stage"; fi
   keel_has_keys "$stage" || keel_die 'No usable public keys; preparation incomplete.'
   # shellcheck disable=SC2016 # Script runs in the unprivileged child shell.
-  runuser -u "$admin" -- sh -c '
+  runuser -u "$admin" -- timeout --kill-after=2s 10s sh -c '
     set -eu
     home=$1
     test ! -L "$home/.ssh"
     mkdir -p "$home/.ssh"
-    chmod 700 "$home/.ssh"
+    test -x "$home/.ssh"
     umask 077
     key_tmp=$(mktemp "$home/.ssh/.keel.XXXXXX")
     trap '\''rm -f "$key_tmp"'\'' EXIT
     cat > "$key_tmp"
-    mv -fT "$key_tmp" "$home/.ssh/authorized_keys"
-  ' sh "$admin_home" < "$stage" || keel_die 'Cannot install administrator keys.'
+    # Recheck the destination after interactive input. A concurrent edit
+    # must not be silently replaced with a merge based on an older copy.
+    dest=$home/.ssh/authorized_keys
+    test ! -L "$dest"
+    if test -e "$dest"; then
+      test -f "$dest"
+      current=$(sha256sum < "$dest")
+    else
+      current=$(sha256sum < /dev/null)
+    fi
+    test "$current" = "$2"
+    chmod 700 "$home/.ssh"
+    mv -fT "$key_tmp" "$dest"
+  ' sh "$admin_home" "$original_digest" < "$stage" || keel_die 'Cannot install administrator keys.'
   echo "Authorized fingerprints for $admin:"; keel_key_display "$stage"
 )

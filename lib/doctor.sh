@@ -208,7 +208,7 @@ keel_doctor() {
   if command -v ufw >/dev/null; then
     if ufw_output="$(keel_ufw status verbose)"; then
       printf '%s\n' "$ufw_output" | keel_ui_details
-      if [[ -f "$KEEL_STATE/managed-firewall" && "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]]; then
+      if keel_security_matches "$KEEL_STATE/managed-firewall"; then
         keel_ui_status PASS 'Local SSH/UFW configuration matches the confirmed baseline.'
       else keel_ui_status UNKNOWN 'No matching confirmed SSH/UFW baseline.'; fi
     else keel_ui_status UNKNOWN 'Cannot query UFW; effective firewall state is unverified.'; fi

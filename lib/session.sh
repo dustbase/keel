@@ -291,7 +291,12 @@ keel_verify_identity() {
   [[ "$KEEL_CONNECTION_START" =~ ^[0-9]+$ ]] || keel_die 'Invalid connection evidence.'
 }
 keel_record_boundary() {
-  printf '%s %s %s\n' "$(keel_boot_id)" "$(keel_ticks)" "$(keel_config_digest)"
+  local boot ticks digest
+  boot="$(keel_boot_id)" || return 1
+  ticks="$(keel_ticks)" || return 1
+  digest="$(keel_config_digest)" || return 1
+  [[ -n "$boot" && "$ticks" =~ ^[0-9]+$ && -n "$digest" ]] || return 1
+  printf '%s %s %s\n' "$boot" "$ticks" "$digest"
 }
 keel_after_boundary() {
   local boot ticks digest extra

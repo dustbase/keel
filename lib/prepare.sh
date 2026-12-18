@@ -153,7 +153,9 @@ keel_init() {
 
   keel_save_config
   keel_atomic_write "$KEEL_STATE/tailscale-tag" "$ts_tag" || return 1
-  keel_atomic_write "$KEEL_STATE/prepared" "$(keel_record_boundary)"
+  local boundary
+  boundary="$(keel_record_boundary)" || return 1
+  keel_atomic_write "$KEEL_STATE/prepared" "$boundary" || return 1
   rm -f "$KEEL_STATE/verified" "$KEEL_STATE/secured" || return 1
   keel_atomic_write "$KEEL_STATE/preparation-status" complete || return 1
   keel_log "Preparation complete"

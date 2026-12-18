@@ -15,7 +15,7 @@ source lib/ssh.sh
 source lib/transaction.sh
 # shellcheck source=lib/security.sh
 source lib/security.sh
-cases=(entrypoint config keys key_staging boundary verify_boundary openssh_evidence tailscale_evidence tailscale_pty digest_locale ssh_checks listener firewall_preflight \
+cases=(entrypoint config keys key_staging boundary verify_boundary openssh_evidence tailscale_evidence tailscale_pty digest_locale digest_failure ssh_checks listener firewall_preflight \
   backup_restore scheduling partial_apply confirmation rollback_failure rollback_race interruption stale_verification secure_scope public_port concurrency \
   configure_input configure_gates configure_rollback configure_confirmation \
   configure_recovery_metadata configure_tailnet_ports configure_write_failure configure_interruption configure_transitions)
@@ -1076,6 +1076,42 @@ JSON
   keel_boot_id() { echo fixture-boot; }
   printf 'fixture-boot 4000 %s\n' "$(keel_config_digest)" > "$scratch/applied-boundary"
   expect_fail keel_after_boundary "$scratch/applied-boundary"
+}
+test_digest_failure() {
+  (
+    # The downstream checksum tool still succeeds when UFW exits nonzero.
+    sha256sum() {
+      if (( $# )); then printf '%s\n' "$1"; else command sha256sum; fi
+    }
+    keel_ufw() { echo 'Status: active'; return 1; }
+    if keel_security_digest > "$scratch/hash"; then fail 'Accepted truncated UFW output.'; fi
+    [[ ! -s "$scratch/hash" ]] || fail 'Failed probe emitted a digest.'
+    keel_ufw() { echo 'Status: inactive'; }
+    expect_fail keel_security_digest
+    keel_ufw() { :; }
+    expect_fail keel_security_digest
+  )
+  (
+    secure_fixture
+    mock_host
+    keel_schedule_rollback() { keel_transaction_phase armed; }
+    keel_apply_security() { echo changed > "$KEEL_SSH_DROPIN"; }
+    keel_security_digest() { echo baseline; return 1; }
+    expect_fail keel_secure
+    [[ ! -e "$KEEL_STATE/pending" ]] || fail 'Evidence failure did not roll back.'
+    assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+    grep -qx rolled_back "$KEEL_BACKUP"/*/phase
+  )
+  confirm_fixture
+  (
+    keel_security_digest() { echo baseline; return 1; }
+    expect_fail keel_confirm
+    expect_fail keel_security_matches "$KEEL_TX/applied-digest"
+  )
+  [[ -f "$KEEL_STATE/pending" && ! -e "$KEEL_STATE/secured" ]] || fail 'Lost recovery after failed inspection.'
+  assert_eq "$(cat "$KEEL_TX/phase")" awaiting_confirmation
+  keel_confirm
+  assert_eq "$(cat "$KEEL_TX/phase")" committed
 }
 test_digest_locale() {
   printf 'fixture\n' > "$KEEL_SSH_DROPIN"

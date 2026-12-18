@@ -16,3 +16,4 @@ bash tests/cli-output.sh
 bash tests/magicdns.sh
 bash tests/docker-guard.sh
 bash tests/remote-peer.sh
+bash tests/key-preservation.sh

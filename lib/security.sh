@@ -83,10 +83,10 @@ keel_firewall_preflight() {
   added="$(keel_ufw show added)" || return 1
   added="$(grep '^ufw ' <<< "$added" || true)"
   if [[ -n "$added" ]]; then
-    [[ -f "$KEEL_STATE/managed-rules" && -f "$KEEL_STATE/managed-firewall" && "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]] || {
+    if [[ ! -f "$KEEL_STATE/managed-rules" ]] || ! keel_security_matches "$KEEL_STATE/managed-firewall"; then
       keel_warn 'Existing or changed UFW rules require manual review.'
       return 1
-    }
+    fi
   fi
   grep -qx 'IPV6=yes' /etc/default/ufw
 }
@@ -176,7 +176,7 @@ keel_secure() {
   keel_check_application_scope "$desired"
   digest="$(keel_config_digest)"
   if [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$digest" ]] &&
-     keel_ssh_check && [[ "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]]; then
+     keel_ssh_check && keel_security_matches "$KEEL_STATE/managed-firewall"; then
     keel_log 'Intended SSH/firewall configuration is already applied.'
     return 0
   fi
@@ -197,7 +197,7 @@ keel_secure() {
   keel_run_security_transaction secure
 }
 keel_run_security_transaction() {
-  local operation="$1" apply=keel_apply_security
+  local operation="$1" apply=keel_apply_security digest boundary
   case "$operation" in
     secure|configure) ;;
     docker-guard) apply=keel_guard_apply ;;
@@ -213,7 +213,7 @@ keel_run_security_transaction() {
   trap 'exit 143' TERM HUP
   keel_transaction_phase applying || keel_die 'Cannot record application phase; recovery remains armed.'
   if [[ "$operation" == configure ]]; then
-    if ! keel_save_config || ! keel_atomic_write "$KEEL_STATE/prepared" "$(keel_record_boundary)"; then
+    if ! keel_save_config || ! boundary="$(keel_record_boundary)" || ! keel_atomic_write "$KEEL_STATE/prepared" "$boundary"; then
       keel_rollback "" || keel_die 'Configuration save and recovery failed; use rescue console.'
       keel_die 'Configuration save failed; previous settings restored.'
     fi
@@ -226,8 +226,10 @@ keel_run_security_transaction() {
     keel_rollback "" || keel_die 'Apply exceeded the deadline and recovery failed; use rescue console.'
     keel_die 'Apply exceeded the recovery window; previous settings restored.'
   fi
-  if ! keel_atomic_write "$KEEL_TX/applied-boundary" "$(keel_record_boundary)" ||
-     ! keel_atomic_write "$KEEL_TX/applied-digest" "$(keel_security_digest)" ||
+  if ! boundary="$(keel_record_boundary)" || [[ -z "$boundary" ]] ||
+     ! digest="$(keel_security_digest)" || [[ -z "$digest" ]] ||
+     ! keel_atomic_write "$KEEL_TX/applied-boundary" "$boundary" ||
+     ! keel_atomic_write "$KEEL_TX/applied-digest" "$digest" ||
      ! keel_transaction_phase awaiting_confirmation; then
     keel_rollback "" || keel_die 'Transaction evidence save and recovery failed; use rescue console.'
     keel_die 'Transaction evidence save failed; previous settings restored.'
@@ -246,7 +248,7 @@ keel_confirm() {
   [[ "$(cat "$KEEL_TX/management-port")" == "$KEEL_LOCAL_PORT" ]] || keel_die 'Confirm using the management port verified before hardening.'
   keel_after_boundary "$KEEL_TX/applied-boundary" || keel_die 'Confirmation requires a connection authenticated after hardening completed, with unchanged intent.'
   keel_ssh_check || keel_die 'SSH policy validation failed; recovery remains armed.'
-  [[ "$(cat "$KEEL_TX/applied-digest")" == "$(keel_security_digest)" ]] || keel_die 'Applied firewall/SSH configuration changed; recover and retry.'
+  keel_security_matches "$KEEL_TX/applied-digest" || keel_die 'Applied SSH or firewall state changed or could not be verified. Recovery remains armed.'
   if [[ "$KEEL_TX_VERSION" == 3 ]]; then
     keel_guard_check "$(cat "$KEEL_TX/guard-policy")" "$KEEL_TX_ID" ||
       keel_die 'Docker guard changed or is unverifiable. Recovery remains armed.'
@@ -343,7 +345,7 @@ keel_configure() {
   [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$(keel_config_digest)" &&
      -f "$KEEL_STATE/managed-firewall" && -f "$KEEL_STATE/managed-rules" ]] ||
     keel_die 'Configure requires a confirmed baseline. Run keel secure and confirm first.'
-  if ! keel_ssh_check || [[ "$(cat "$KEEL_STATE/managed-firewall")" != "$(keel_security_digest)" ]]; then
+  if ! keel_ssh_check || ! keel_security_matches "$KEEL_STATE/managed-firewall"; then
     keel_die 'Confirmed SSH/firewall baseline differs. Review sudo keel doctor before changing configuration.'
   fi
   old_rules="$(keel_desired_rules)" || keel_die 'Cannot determine current firewall intent.'
@@ -421,8 +423,10 @@ keel_guard_install() {
   keel_verify_identity || return 1
   keel_no_pending || return 1
   keel_require_verification || return 1
-  [[ -f "$KEEL_STATE/secured" && "$(cat "$KEEL_STATE/secured")" == "$(keel_config_digest)" &&
-     -f "$KEEL_STATE/managed-firewall" && "$(cat "$KEEL_STATE/managed-firewall")" == "$(keel_security_digest)" ]] || keel_die 'Confirmed firewall baseline required.'
+  if [[ ! -f "$KEEL_STATE/secured" || "$(cat "$KEEL_STATE/secured")" != "$(keel_config_digest)" ]] ||
+     ! keel_security_matches "$KEEL_STATE/managed-firewall"; then
+    keel_die 'Confirmed firewall baseline required.'
+  fi
   keel_ssh_check || keel_die 'A confirmed, unchanged SSH/UFW baseline is required.'
   keel_security_preflight || return 1
   keel_guard_preflight "$1" || keel_die 'Require private/tunnel, Tailscale, non-overlapping SSH, local Docker, nft and no existing guard. See docs/security.md.'
