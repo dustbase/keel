@@ -2,8 +2,8 @@
 # Public bootstrap: installs a reviewed runtime; never applies hardening.
 set -Eeuo pipefail
 umask 077
-readonly KI_REF=b38f17bb5ced73d230f98d399eba58a629a603db
-readonly KI_SHA256=290d3a0d127623cf870057a5bc08048d297d08a1c5b4804b03f74c39a5c4ee17
+readonly KI_REF=484190cd7ceaf5ed38ffa5e1979a3adb7fd3cb94
+readonly KI_SHA256=076e135097fd4b14fe38df8b91b2ca7f2d0ce617773ee35b97882c50297ed3b8
 readonly KI_URL="https://codeload.github.com/dustbase/keel/tar.gz/$KI_REF"
 readonly KI_ROOT="keel-$KI_REF"
 KI_MODULES=(common doctor keys prepare security session ssh transaction)
