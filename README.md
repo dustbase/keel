@@ -50,7 +50,7 @@ no-op apart from repairing its command symlink. Untrusted layouts or unrelated
 `keel` commands are refused. Automatic updates require Python 3 and Linux atomic
 directory exchange; Keel refuses an unsupported exchange instead of replacing
 files sequentially. The preview's runtime
-pin is `484190cd7ceaf5ed38ffa5e1979a3adb7fd3cb94`; updating it requires reviewing
+pin is `e0fddedd2696db22d0c4ae414a2d46ab2fdab1e1`; updating it requires reviewing
 the new runtime and updating its archive checksum together.
 
 Updates preserve settings, accounts, keys, and SSH/firewall configuration, and

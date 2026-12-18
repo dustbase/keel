@@ -85,6 +85,7 @@ tail -n +2 "$scratch/batch" > "$scratch/live"
 echo 'chain foreign {}' >> "$scratch/live"
 reject keel_rollback ""
 grep -q foreign "$scratch/live"
+[[ -f "$KEEL_GUARD_HOOK" && -f "$KEEL_GUARD_FILE" && -f "$KEEL_STATE/pending" ]]
 tail -n +2 "$scratch/batch" > "$scratch/live"
 touch "$scratch/fail-delete"
 reject keel_rollback ""

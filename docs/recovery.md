@@ -25,10 +25,14 @@ Its new intent is persisted only after recovery is armed and the transaction has
 entered applying. Recovery restores those snapshots with the previous SSH/UFW
 policy, keeping the saved profile consistent with the restored rules. Missing or
 failed intent restoration is a recovery failure; pending state and backups remain
-available for rescue-console repair and another rollback attempt. Configure uses
-transaction format 2, which requires its configure operation marker; security-only
-format 1 transactions remain recoverable. Intent snapshots are restored byte for
-byte, preserving their recorded preparation digest.
+available for rescue-console repair and another rollback attempt. Secure uses
+format 4 and configure uses format 5. Both require explicit `ssh-presence`
+and `ufw-status` records, including when the drop-in was absent or UFW was
+inactive. Restore missing evidence from a trusted backup before retrying.
+Never guess these values. Legacy formats 1 and 2 remain readable but cannot
+distinguish a lost positive UFW marker from an originally inactive firewall.
+Configure requires its operation marker and restores intent snapshots byte
+for byte, preserving their recorded preparation digest.
 
 ## After a runtime update, rollback or UFW package change
 
@@ -113,7 +117,10 @@ The new runtime reports this condition explicitly rather than silently clearing 
 
 Version 3 records the selected policy and verified absence of guard resources
 before publication. The timer and boot recovery use the same rollback path.
-The transaction-specific ingress chain identifies the live table. Rollback
+Rollback compares the full live table with the expected policy and
+transaction chain before removing persistence and again before deletion.
+Coordinate other firewall writers throughout recovery. An unrelated writer
+can still change the table between the last check and deletion. Rollback
 removes the startup hook, reloads systemd, removes the generated file and
 deletes the owned table. It leaves Docker running and preserves SSH/UFW.
 If ownership cannot be determined or cleanup fails, retain pending evidence,

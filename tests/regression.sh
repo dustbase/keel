@@ -473,6 +473,16 @@ test_backup_restore() {
   assert_eq "$(cat "$scratch/etc/ufw/user.rules")" 'original rule'
   assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
   [[ ! -e "$scratch/etc/ufw/extra.rules" && ! -e "$KEEL_STATE/pending" ]] || fail 'Incomplete restoration.'
+  # Older backups still use positive markers and lack explicit status files.
+  keel_backup_security
+  keel_atomic_write "$KEEL_TX/version" 1
+  rm "$KEEL_TX/ssh-presence" "$KEEL_TX/ufw-status"
+  touch "$KEEL_TX/had-ssh" "$KEEL_TX/ufw-was-active"
+  keel_transaction_phase applying
+  echo changed > "$KEEL_SSH_DROPIN"
+  keel_rollback
+  assert_eq "$(cat "$KEEL_SSH_DROPIN")" 'original ssh'
+  assert_eq "$(cat "$scratch/ufw-state")" active
   # Originally absent SSH file and inactive firewall remain absent/inactive.
   command rm "$KEEL_SSH_DROPIN"
   echo inactive > "$scratch/ufw-state"

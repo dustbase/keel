@@ -1,7 +1,10 @@
 # Disposable-VM release acceptance
 
+The [Docker and Tailscale matrix](MATRIX-2026-12-18.md) records the runtime
+pin, independent review, recovery corrections and retests.
+
 The [firewall and key regression report](FIREWALL-KEYS-2026-12-18.md) covers
-the current runtime pin and the two follow-up review findings.
+the preceding runtime pin and the two earlier review findings.
 
 The [independent audit follow-up](AUDIT-FOLLOWUP-2026-12-17.md) covers
 remote-peer checks, lock isolation and recovery faults.
@@ -64,6 +67,9 @@ See the limits in each report for cases still pending.
 On disposable Ubuntu 24.04 and 26.04 VMs with independent console recovery,
 exercise both Tailscale SSH modes and reject public OpenSSH for guard install.
 Test all three presets against dual-stack host listeners and published ports.
+Check the outside client's IPv4 and IPv6 routes before and during exit-node
+selection. Use a separate namespace or pin both direct destinations to the
+outside interface. Discard any outside measurements routed through tailscale0.
 From a tailnet peer and a separate outside client verify TCP and UDP access,
 including QUIC, before/during/after confirmation. Check loopback proxying,
 bridge and custom-network HTTPS, a fresh build, exit-node forwarding and
